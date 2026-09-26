@@ -1,0 +1,112 @@
+make -C xband-abf-digital spi_tb_scratch_chain
+make -C xband-abf-digital spi_tb_sc_mode_chain
+make -C xband-abf-digital spi_tb_sc_trigger_chain
+
+#regenerate html docs
+cd /home/matt-kahane/fpaa/xband-abf-digital && source ../.venv/bin/activate && make register_docs
+
+# ---------------------------------------------------------------------------
+# fifo/ -- run from ~/fpaa
+# ---------------------------------------------------------------------------
+
+#lint both FIFOs (sync + dual-clock)
+make -C fifo lint
+
+#single-clock cut-through FIFO bench
+make -C fifo sim
+
+#dual-clock FIFO bench (clocks incommensurate + phase offset by default)
+make -C fifo async
+
+#dual-clock FIFO at a different depth / clock rates (periods in ps)
+make -C fifo async AD=8 WRP=10000 RDP=7300 RDPH=1900
+
+#full fifo regression: dual-clock matrix then cut-through matrix
+make -C fifo regress
+
+# ---------------------------------------------------------------------------
+# daisy_master/ -- run from ~/fpaa
+# ---------------------------------------------------------------------------
+
+#lint all RTL (top, spi slave + its pin domain, csr, bridge, deframer)
+make -C daisy_master lint
+
+#smallest sim: poke SCRATCH, read it back, print both directions of the wire.
+#the MOSI line is literally what the MCU should send.
+make -C daisy_master scratch
+
+#read one register only, e.g. ID -> 0xd1 (expect MISO c0 c0 c0 d1)
+make -C daisy_master scratch ADDR=0x00 PEEKONLY=1
+
+#poke a different value
+make -C daisy_master scratch VAL=0x3C
+
+#slave bench at the nominal operating point (host_sck = clk/8)
+make -C daisy_master slave
+
+#slave bench at the documented ceiling, host_sck = clk/2
+make -C daisy_master slave SCKP=20000
+
+#slave bench at an arbitrary clk-to-sck phase (nothing may depend on phase)
+make -C daisy_master slave SCKP=20000 SCKPH=1234
+
+#fastest period that still works: 0.77x clk, just under the 0.79x turnaround bound
+make -C daisy_master slave SCKP=13000
+
+#over the bound: data is knowingly wrong, err_tx_late firing is the pass condition
+make -C daisy_master slave SCKP=10000 XLATE=1
+
+#frame-level bench (deframer + FIFOs + CSR, random traffic)
+make -C daisy_master sim
+
+#frame-level bench with host_sck at clk/2 -- proves CSR read data still lands in B3
+make -C daisy_master sim RATIO=2
+
+#frame-level bench with different FIFO geometry / cut-through
+make -C daisy_master sim CD=4 DD=192 CT=1
+
+#full daisy_master regression (slave rate+phase matrix, tx_late negative test,
+#then the frame-level geometry matrix)
+make -C daisy_master regress
+
+#dump a VCD -- works on every target above
+make -C daisy_master sim TRACE=1
+
+# ---------------------------------------------------------------------------
+# multichip_tb/ -- run from ~/fpaa
+#
+# the FPGA against a real 4-FEM chain: daisy_master_top driving four real
+# spi_peripheral instances. one clock configuration, two tests, ~0.1 s.
+# no knobs on purpose -- the sweeps live in daisy_master and xband-abf-digital.
+# ---------------------------------------------------------------------------
+
+#test 1 alone: device IDs, then one write putting a different byte in the same
+#register of every FEM and one read bringing them back. expect 3545 checks
+make -C multichip_tb sim_reg
+
+#test 2 alone: GBU_TX -> GBU_RX -> SC trigger, then all 32 coefficient registers
+#of all 4 FEMs read back. expect 30549 checks
+make -C multichip_tb sim_gbu
+
+#both back to back, the regression. expect 33666 checks, 0 errors
+make -C multichip_tb sim
+
+#both tests end by draining the MISO capture ring in a single class-1 frame.
+#the tests are independent -- either runs alone, bring-up runs either way.
+
+#... and dump a VCD. each target names its own, so traces do not overwrite:
+#multichip_reg.vcd (2.5 MB), multichip_gbu.vcd (20 MB), multichip.vcd (22 MB)
+make -C multichip_tb sim_gbu TRACE=1
+
+#... printing every passing check, not just the failures
+make -C multichip_tb sim_reg VERBOSE=1
+
+make -C multichip_tb clean
+
+#add ip address to adapter
+sudo ip addr add 192.168.4.1/24 dev enx00e04c6810e4
+
+
+#flatbuffer server from colony
+cmake --build build-h755 --target flash_nucleo-h755zi
+.venv/bin/python api/halo/node_client.py IDLE|ON|OFF

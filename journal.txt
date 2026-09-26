@@ -1,0 +1,7 @@
+Week 1 (ending Sept 18)
+Simulated a daisy master with several FEMs
+
+Week 2(ending Sep 25)
+Brought up Nucleo board.
+Brought up network stack with interrupt handling that could handle ping
+Implemented flat buffer client (PC in python) and server that blinks LED based on mode command.
