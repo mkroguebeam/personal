@@ -1,7 +1,29 @@
+Todo:
+submodule the fem into fpaa
+set up nightly regression
+Check beamforming math with Eric's code
+
 Week 1 (ending Sept 18)
 Simulated a daisy master with several FEMs
 
 Week 2(ending Sep 25)
 Brought up Nucleo board.
 Brought up network stack with interrupt handling that could handle ping
-Implemented flat buffer client (PC in python) and server that blinks LED based on mode command.
+Implemented flat buffer client (PC in python) and server that blinks LED based on mode command
+
+Week 3 (ending Oct 2)
+Arty Z7 build
+Remove ncs
+render register docs
+
+Week 4 (ending Oct 9)
+Automatic beamforming pipeline
+short command gating
+   - gate on beamforming engine
+   - gate on host
+   - beamforming engine can generate short commands automatically
+Beamforming software
+
+
+Week 5 (ending Oct 16)
+Questa simulations

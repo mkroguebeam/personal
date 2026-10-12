@@ -110,3 +110,11 @@ sudo ip addr add 192.168.4.1/24 dev enx00e04c6810e4
 #flatbuffer server from colony
 cmake --build build-h755 --target flash_nucleo-h755zi
 .venv/bin/python api/halo/node_client.py IDLE|ON|OFF
+
+#flatbuffer spi server
+cmake --build build-h755 --target flash_nucleo-h755zi
+.venv/bin/python api/halo/host_spi_client.py
+
+#steering test:
+cmake --build build-h755 --target flash_nucleo-h755zi
+./api/halo/steer_sweep.sh
