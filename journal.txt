@@ -1,7 +1,9 @@
 Todo:
-submodule the fem into fpaa
-set up nightly regression
 Check beamforming math with Eric's code
+Speed up host SPI
+set up nightly regression
+set up merge gate
+submodule the fem into fpaa
 
 Week 1 (ending Sept 18)
 Simulated a daisy master with several FEMs
