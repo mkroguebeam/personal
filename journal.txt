@@ -1,9 +1,12 @@
 Todo:
-Check beamforming math with Eric's code
-Speed up host SPI
+steer_sweep_test should use calibration data
+Scheduled pointing
+JIT pointing
+Program cal table with a taper mode via fbs. cal table stored on arty.
 set up nightly regression
 set up merge gate
-submodule the fem into fpaa
+Boot.bin 
+GIT Hash in register
 
 Week 1 (ending Sept 18)
 Simulated a daisy master with several FEMs
@@ -29,3 +32,9 @@ Beamforming software
 
 Week 5 (ending Oct 16)
 Questa simulations
+ARTY PS as host AXI instead of host spi (unmerged)
+gPTP served from linux machine (unmerged)
+Automated check between golden beamforming and beamforming engine in hardware
+submodule the abf FEM
+pointing and tx/rx scheduling
+build calibration and taper into firmware. allow api to change it

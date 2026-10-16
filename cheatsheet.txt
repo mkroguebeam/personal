@@ -118,3 +118,36 @@ cmake --build build-h755 --target flash_nucleo-h755zi
 #steering test:
 cmake --build build-h755 --target flash_nucleo-h755zi
 ./api/halo/steer_sweep.sh
+
+#manual steering test
+./api/halo/steer_setup.sh
+.venv/bin/python api/halo/daisy_client.py 192.168.4.20:42020 --steer 0 0
+.venv/bin/python api/halo/daisy_client.py 192.168.4.20:42020 --commit
+
+.venv/bin/python api/halo/daisy_client.py 192.168.4.20:42020 --steer 15 0
+.venv/bin/python api/halo/daisy_client.py 192.168.4.20:42020 --commit
+
+.venv/bin/python api/halo/daisy_client.py 192.168.4.20:42020 --steer 30 90
+.venv/bin/python api/halo/daisy_client.py 192.168.4.20:42020 --commit
+
+#AXI Host
+cmake --build build-arty --target load_arty-z7
+.venv/bin/python api/halo/daisy_client.py with no options checks the link: ID, map version, scratch register, and the 100 MHz clock.
+.venv/bin/python api/halo/daisy_client.py --fem-check
+.venv/bin/python api/halo/daisy_client.py --setup --load-tables --steer 30 45 --commit
+
+ptp:
+ ./scripts/ptp/gm.sh 
+ picocom -b 115200 /dev/serial/by-id/usb-Digilent_Digilent_Adept_USB_Device_003017A5C5C7-if01-port0
+ sudo tcpdump -i enx6c6e07552e19 -e ether proto 0x88f7
+
+# sweep schedule with pointing in the middle
+.venv/bin/python api/halo/beam_schedule.py run --sweep -30 30 0.6 --duration 20 &
+sleep 5; .venv/bin/python api/halo/beam_schedule.py steer 10 0 --hold 2; wait
+
+#run a schedule
+.venv/bin/python api/halo/beam_schedule.py run --csv api/halo/schedule_example_offset.csv --timebase offset
+
+#point in the middle
+.venv/bin/python api/halo/beam_schedule.py steer 10 0 --hold 2
+
