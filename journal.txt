@@ -1,8 +1,8 @@
 Todo:
-steer_sweep_test should use calibration data
-Scheduled pointing
-JIT pointing
-Program cal table with a taper mode via fbs. cal table stored on arty.
+Make client server interface seem new (no need for backward compat)
+Point telemetry records to flash
+Boot time recovery? what is sclk doing at reset?
+Bazel!
 set up nightly regression
 set up merge gate
 Boot.bin 
@@ -33,8 +33,28 @@ Beamforming software
 Week 5 (ending Oct 16)
 Questa simulations
 ARTY PS as host AXI instead of host spi (unmerged)
-gPTP served from linux machine (unmerged)
+gPTP served from linux machine
 Automated check between golden beamforming and beamforming engine in hardware
 submodule the abf FEM
 pointing and tx/rx scheduling
 build calibration and taper into firmware. allow api to change it
+JIT pointing
+drone radars in radar sim
+Program cal table with a taper mode via fbs. cal table stored on arty.
+
+Week 6 (ending Oct 23)
+Clean up colony repo layout
+radar-sim on docker
+daisy master recovery state machine
+daisy master fault inject recovery scripts
+zu1cg build/power estimation
+external trx
+steer_sweep_test should use calibration data 
+Telemetry plan in colony (remove fem health check from user interface, add something else)
+Make radar bench gate tests MUCH smaller
+Eastern Ukraine Map
+Display radar sim area
+
+
+
+
