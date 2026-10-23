@@ -1,231 +1,166 @@
-make -C abf_v1_digital spi_tb_scratch_chain
-make -C abf_v1_digital spi_tb_sc_mode_chain
-make -C abf_v1_digital spi_tb_sc_trigger_chain
+# fpaa commands run from ~/work/fpaa, colony commands from ~/work/colony.
+# Debug port is 192.168.4.20:42021 (debug_client's default when no host given).
 
-#regenerate html docs
-cd /home/matt/work/fpaa/abf_v1_digital && source ../.venv/bin/activate && make register_docs
+# ===========================================================================
+# BENCH
+# ===========================================================================
 
-# ---------------------------------------------------------------------------
-# fifo/ -- run from ~/work/fpaa
-# ---------------------------------------------------------------------------
-
-#lint both FIFOs (sync + dual-clock)
-make -C fifo lint
-
-#single-clock cut-through FIFO bench
-make -C fifo sim
-
-#dual-clock FIFO bench (clocks incommensurate + phase offset by default)
-make -C fifo async
-
-#dual-clock FIFO at a different depth / clock rates (periods in ps)
-make -C fifo async AD=8 WRP=10000 RDP=7300 RDPH=1900
-
-#full fifo regression: dual-clock matrix then cut-through matrix
-make -C fifo regress
-
-# ---------------------------------------------------------------------------
-# daisy_master/ -- run from ~/work/fpaa
-# ---------------------------------------------------------------------------
-
-#lint all RTL (top, spi slave + its pin domain, csr, bridge, deframer)
-make -C daisy_master lint
-
-#smallest sim: poke SCRATCH, read it back, print both directions of the wire.
-#the MOSI line is literally what the MCU should send.
-make -C daisy_master scratch
-
-#read one register only, e.g. ID -> 0xd1 (expect MISO c0 c0 c0 d1)
-make -C daisy_master scratch ADDR=0x00 PEEKONLY=1
-
-#poke a different value
-make -C daisy_master scratch VAL=0x3C
-
-#slave bench at the nominal operating point (host_sck = clk/8)
-make -C daisy_master slave
-
-#slave bench at the documented ceiling, host_sck = clk/2
-make -C daisy_master slave SCKP=20000
-
-#slave bench at an arbitrary clk-to-sck phase (nothing may depend on phase)
-make -C daisy_master slave SCKP=20000 SCKPH=1234
-
-#fastest period that still works: 0.77x clk, just under the 0.79x turnaround bound
-make -C daisy_master slave SCKP=13000
-
-#over the bound: data is knowingly wrong, err_tx_late firing is the pass condition
-make -C daisy_master slave SCKP=10000 XLATE=1
-
-#frame-level bench (deframer + FIFOs + CSR, random traffic)
-make -C daisy_master sim
-
-#frame-level bench with host_sck at clk/2 -- proves CSR read data still lands in B3
-make -C daisy_master sim RATIO=2
-
-#frame-level bench with different FIFO geometry / cut-through
-make -C daisy_master sim CD=4 DD=192 CT=1
-
-#full daisy_master regression (slave rate+phase matrix, tx_late negative test,
-#then the frame-level geometry matrix)
-make -C daisy_master regress
-
-#dump a VCD -- works on every target above
-make -C daisy_master sim TRACE=1
-
-# ---------------------------------------------------------------------------
-# multichip_tb/ -- run from ~/work/fpaa
-#
-# the FPGA against a real 4-FEM chain: daisy_master_top driving four real
-# spi_peripheral instances. one clock configuration, two tests, ~0.1 s.
-# no knobs on purpose -- the sweeps live in daisy_master and abf_v1_digital.
-# ---------------------------------------------------------------------------
-
-#test 1 alone: device IDs, then one write putting a different byte in the same
-#register of every FEM and one read bringing them back. expect 3545 checks
-make -C multichip_tb sim_reg
-
-#test 2 alone: GBU_TX -> GBU_RX -> SC trigger, then all 32 coefficient registers
-#of all 4 FEMs read back. expect 30549 checks
-make -C multichip_tb sim_gbu
-
-#both back to back, the regression. expect 33666 checks, 0 errors
-make -C multichip_tb sim
-
-#both tests end by draining the MISO capture ring in a single class-1 frame.
-#the tests are independent -- either runs alone, bring-up runs either way.
-
-#... and dump a VCD. each target names its own, so traces do not overwrite:
-#multichip_reg.vcd (2.5 MB), multichip_gbu.vcd (20 MB), multichip.vcd (22 MB)
-make -C multichip_tb sim_gbu TRACE=1
-
-#... printing every passing check, not just the failures
-make -C multichip_tb sim_reg VERBOSE=1
-
-make -C multichip_tb clean
-
-#add ip address to adapter
+# host IP on the bench adapter
 sudo ip addr add 192.168.4.1/24 dev enx00e04c6810e4
 
-## FEMULATOR flash
-matt@matt-desktop:/cluster/projects/digital/halo_abf/morsucci/cmod_s7$ vivado -mode batch -source cmod_s7_flash.tcl
+# Arty Z7 serial console
+picocom -b 115200 /dev/serial/by-id/usb-Digilent_Digilent_Adept_USB_Device_003017A5C5C7-if01-port0
 
-# ---------------------------------------------------------------------------
-# colony -- run from ~/work/colony
-#
-# firmware is device/, protocols are interfaces/, PC tools are host/.
-# the Python is one package, roguebeam, in host/python/src/roguebeam (apps in
-# roguebeam/apps). its commands are in .venv/bin (./init.sh installs them):
-# beam_control_client (the reference client), debug_client (the debug port) and
-# telemetry_decode (the node's telemetry, internal). a new command needs the
-# install again: .venv/bin/pip install -e host/python
-# ---------------------------------------------------------------------------
+# FEMulator (CMOD-S7): write the bitstream to QSPI flash
+cd /cluster/projects/digital/halo_abf/morsucci/cmod_s7 && vivado -mode batch -source cmod_s7_flash.tcl
 
-# build and flash both cores: the beam control server on the CM7, park (waits, touches nothing) on the CM4
-cmake --workflow --preset h755-flash
-#LED test is on the debug port now (the beam control client lost `mode` in 76a2d8c);
-#needs a debug build, and --led can't combine with other options or --trace
-.venv/bin/debug_client --led slow   # red LED blinks at 1 Hz (was mode idle)
-.venv/bin/debug_client --led fast   # red LED blinks at 4 Hz (was mode on)
-.venv/bin/debug_client --led off    # red LED off; lit only while a handler runs
-                                    # (stuck on = a handler never returned)
+# ===========================================================================
+# FPAA -- abf_v1_digital (FEM RTL)
+# ===========================================================================
 
-#after a pull that moves files or renames commands: rerun init.sh (submodules,
-#and the editable install that puts the commands in .venv/bin -- 814cabc renamed
-#beam-control/debug-client to beam_control_client/debug_client), and add --fresh
-#to the next workflow (throws the build dir's cache away; no rm needed)
+# FEM bench, every test
+make -C abf_v1_digital abf_v1_digital_tb
+# one test, longer chain (tests: scratch_rw sc_mode sc_trig_simple gbus ext_trig break_recovery ...)
+make -C abf_v1_digital abf_v1_digital_tb TEST=scratch_rw N_DEVICES=4
+# regenerate the register HTML docs
+cd ~/work/fpaa/abf_v1_digital && source ../.venv/bin/activate && make register_docs
+
+# ===========================================================================
+# FPAA -- fifo
+# ===========================================================================
+
+make -C fifo lint                                     # lint both FIFOs
+make -C fifo sim                                      # cut-through FIFO bench
+make -C fifo async                                    # dual-clock FIFO bench
+make -C fifo async AD=8 WRP=10000 RDP=7300 RDPH=1900  # dual-clock, other depth/periods (ps)
+make -C fifo regress                                  # both matrices
+
+# ===========================================================================
+# FPAA -- daisy_master   (any sim target: WAVES=1 then `make view`, GUI=1, SIM=verilator)
+# ===========================================================================
+
+make -C daisy_master lint                      # lint the RTL
+make -C daisy_master smoke                     # one of everything, <1 min -- use while iterating
+make -C daisy_master sim                       # full-master bench, default geometry
+make -C daisy_master sim CD=4 DD=192 CT=1      # other FIFO depths / cut-through
+make -C daisy_master sim NCH=16 RS=1           # 16 chains, FIFOs + ring in block RAM
+make -C daisy_master sim AXBP=50               # AXI back-pressure, % per clock
+make -C daisy_master engine NFEM=8 DIV=24      # tx engine alone, 8 FEMs, 2 MHz sclk
+make -C daisy_master regress                   # config matrix
+make -C daisy_master regress_all               # Questa then Verilator (nightly)
+make -C daisy_master register_docs             # register map HTML into html_doc/
+make -C daisy_master arty                      # Arty Z7 bitstream
+make -C daisy_master arty_prog                 # program the Arty over JTAG
+
+# ===========================================================================
+# FPAA -- multichip_tb   (daisy_master_top against real FEMs; tests run alone or together)
+# ===========================================================================
+
+make -C multichip_tb sim                       # all five tests, the regression
+make -C multichip_tb sim_reg                   # 1: per-FEM register write + readback
+make -C multichip_tb sim_gbu                   # 2: dual-beam GBU refresh, SC trigger
+make -C multichip_tb sim_trig                  # 3: same refresh via ext_trig_mode pin
+make -C multichip_tb sim_bf                    # 4: tables, FPGA-computed steers, readback
+make -C multichip_tb sim_recover               # 5: desync, watchdog cut, brownout, recovered
+make -C multichip_tb sim_multichain            # 4 chains x 1 FEM, all engines at once
+make -C multichip_tb sim_client                # replay colony's debug_client fem-check
+make -C multichip_tb sim_gbu WAVES=1           # record waves, then `make -C multichip_tb view`
+make -C multichip_tb sim_reg VERBOSE=1         # print passing checks too
+make -C multichip_tb clean
+
+# ===========================================================================
+# COLONY -- build / flash
+# ===========================================================================
+
+# after a pull that moves files or renames commands: submodules + .venv/bin commands
 ./init.sh
-cmake --workflow --preset arty-load --fresh
-
-#any other target: configure (creates the dir if needed), then build
-#cmake --list-presets=all lists the configure, build and workflow presets
+# Arty Z7: build + load (add --fresh after init.sh to drop the build cache)
+cmake --workflow --preset arty-load
+# Arty with the health monitor on chain 0 only (bench has FEMs on chain 0; else ok=false)
+cmake --preset arty -DBCS_MONITOR_CHAINS=0x1 && cmake --workflow --preset arty-load
+# customer build: no debug port
+cmake --preset arty -B build-arty-customer -DBCS_DEBUG=OFF
+# one target: configure + build (cmake --list-presets=all for the rest)
 cmake --preset arty && cmake --build --preset arty --target debug_beam_control_server_arty-z7
+# H755: beam control server on CM7, park on CM4 (no FPGA, so only debug_client led works)
+cmake --workflow --preset h755-flash
 
-#every test that needs no hardware
-#roguebeam's tests, the beamforming model's among them (163, ~3 s)
+# ===========================================================================
+# COLONY -- tests / codegen (no hardware)
+# ===========================================================================
+
+# roguebeam + beamforming model unit tests (~3 s)
 (cd host/python && ../../.venv/bin/python -m unittest discover -s tests -t .)
-#the HALO pattern model's consistency test; needs pip install -e 'host/python[plot]'
+# HALO pattern consistency (needs pip install -e 'host/python[plot]')
 .venv/bin/python -m unittest roguebeam.beamforming_model.pattern_visualize.test_consistency
+# firmware host tests
 device/apps/beam_control_server/test/run.sh
 device/libs/ptp/test/run.sh
-
-#after editing a .fbs: regenerate the C++ and Python, or check they match
+# after editing a .fbs: regenerate C++/Python, or just check they match
 interfaces/generate.sh
 interfaces/generate.sh --check
 
-#customer build: no debug port (42021), so no raw register access
-cmake --preset arty -B build-arty-customer -DBCS_DEBUG=OFF
+# ===========================================================================
+# COLONY -- debug port (debug_client)
+# ===========================================================================
 
-#beam control server on the H755: red LED blinks 1 Hz (slow) or 4 Hz (fast). No FPGA behind it, so the other debug_client commands get ok false
-cmake --workflow --preset h755-flash
-.venv/bin/debug_client --led slow|fast|off
+.venv/bin/debug_client link                    # link check: ID, map version, scratch, 100 MHz clock
+.venv/bin/debug_client fem-check               # FEMs answer on the chain
+.venv/bin/debug_client led slow                # 1 Hz blink (fast = 4 Hz, off = lit only in a handler)
+.venv/bin/debug_client health --chains 0x1     # chain health
+.venv/bin/debug_client health --fems --chains 0x1
+.venv/bin/debug_client recover --chains 0x1    # resync a chain (FEMs have no reset; reload leaves them out of step)
+.venv/bin/debug_client telemetry t.tlog        # bench copy of telemetry; leaves unread alone
+.venv/bin/debug_client --help                  # every command; <command> --help for its options
 
-#AXI host: Arty Z7, daisy_master in the PL. debug_client is the debug port, 42021
-cmake --workflow --preset arty-load
-#no options checks the link: ID, map version, scratch register, and the 100 MHz clock
-.venv/bin/debug_client
-.venv/bin/debug_client --fem-check
-.venv/bin/debug_client --setup --n 6 --load-tables --steer 30 45 --commit
+# setup + steer + commit in one go
+.venv/bin/debug_client setup-steer 30 45 --n 6 --load-tables
+# manual steer + verify, one run each (verify needs the setup's table options; default grid is 4 2)
+.venv/bin/python host/scripts/steer_sweep.py --setup-only
+.venv/bin/debug_client --chains 0x1 steer 30 90
+.venv/bin/debug_client --chains 0x1 commit
+.venv/bin/debug_client --chains 0x1 verify 30 90 --grid 4 6
 
-#steering test (Arty loaded as above): loads 4x6 grid tables, steers 10 points on chain 0,
-#checks each readback vs beamforming_model.fixed (exact) and .coefficients (1 code); exit 1 on any fail
+# ===========================================================================
+# COLONY -- automated HW checks (exit 1 on any fail)
+# ===========================================================================
+
+# steer 10 points on chain 0 (4x6 grid), check readback vs the model
 .venv/bin/python host/scripts/steer_sweep.py
 .venv/bin/python host/scripts/steer_sweep.py --halo --taper uniform
 .venv/bin/python host/scripts/steer_sweep.py --point 30 45 --point 0 0 --dwell 5 --show
-#against the node's own boot tables (HALO firmware, taylor20, flat cal)
+# against the node's own boot tables (HALO, taylor20, flat cal)
 .venv/bin/python host/scripts/steer_sweep.py --no-setup --halo
 
-#manual steering test (--verify needs the same table options as the setup: debug_client's grid default is 4 2)
-.venv/bin/python host/scripts/steer_sweep.py --setup-only
-.venv/bin/debug_client 192.168.4.20:42021 --chains 0x1 --steer 0 0
-.venv/bin/debug_client 192.168.4.20:42021 --chains 0x1 --commit
-.venv/bin/debug_client 192.168.4.20:42021 --chains 0x1 --verify 0 0 --grid 4 6
-
-.venv/bin/debug_client 192.168.4.20:42021 --chains 0x1 --steer 30 90 --commit --verify 30 90 --grid 4 6
-
-ptp:
- ./host/scripts/ptp/gm.sh
- picocom -b 115200 /dev/serial/by-id/usb-Digilent_Digilent_Adept_USB_Device_003017A5C5C7-if01-port0
- sudo tcpdump -i enx6c6e07552e19 -e ether proto 0x88f7
-
-# sweep schedule with pointing in the middle
-.venv/bin/beam_control_client run --sweep -30 30 0.6 --duration 20 &
-sleep 5; .venv/bin/beam_control_client steer 10 0 --hold 2; wait
-
-#run a schedule
-.venv/bin/beam_control_client run --csv host/examples/schedule_example_offset.csv --timebase offset --chains 0x1
-
-#point in the middle
-.venv/bin/beam_control_client steer 10 0 --hold 2 --chains 0x1
-
-#change the taper: the node reloads its CAL tables (uniform or taylor20)
-.venv/bin/beam_control_client setup --taper uniform
-#back to the default, taylor20
-.venv/bin/beam_control_client setup
-#the first line shows the taper in use
-.venv/bin/beam_control_client status
-
-#panel health: what the customer sees on every reply (ok, unread), and the
-#telemetry they drain for us. the bench has FEMs on chain 0 only, so build with
-#the monitor on that chain alone, or ok is false from the 15 empty chains
-cmake --preset arty -DBCS_MONITOR_CHAINS=0x1 && cmake --workflow --preset arty-load
-.venv/bin/beam_control_client panel                     # exits 1 unless ok
-.venv/bin/beam_control_client telemetry t.tlog          # drain (clears unread), resumes after t.tlog's last record
-.venv/bin/beam_control_client telemetry t.tlog --follow # keep draining, every second
-.venv/bin/telemetry_decode t.tlog                       # readable; --snapshots lists them all, --csv OUT
-.venv/bin/debug_client --telemetry t.tlog               # the bench's copy; leaves unread alone
-
-#chain health and recovery: debug port only since protocol v3 (was beam_control_client health/recover)
-#FEMs have no reset pin: a firmware reload leaves chains out of step from an earlier run
-.venv/bin/debug_client --health --chains 0x1
-.venv/bin/debug_client --health --fems --chains 0x1
-.venv/bin/debug_client --recover --chains 0x1
-
-
-#Fem faults: recovers the chains first if they are not OK, then checks the
-#health check, and the customer's unread (and ok, when it was true before)
-.venv/bin/python host/scripts/fem_fault.py desync --chains 0x1
-.venv/bin/python host/scripts/fem_fault.py desync --chains 0x1 --recover
+# FEM fault injection: recovers first if needed, then checks health + customer unread/ok
+.venv/bin/python host/scripts/fem_fault.py desync   --chains 0x1
+.venv/bin/python host/scripts/fem_fault.py desync   --chains 0x1 --recover
 .venv/bin/python host/scripts/fem_fault.py brownout --chains 0x1
-.venv/bin/python host/scripts/fem_fault.py corrupt --chains 0x1 --recover
+.venv/bin/python host/scripts/fem_fault.py corrupt  --chains 0x1 --recover
 
+# ===========================================================================
+# COLONY -- customer API (beam_control_client)
+# ===========================================================================
 
+.venv/bin/beam_control_client status                    # first line shows the taper
+.venv/bin/beam_control_client setup --taper uniform     # reload CAL tables with uniform taper
+.venv/bin/beam_control_client setup                     # back to taylor20
+.venv/bin/beam_control_client steer 10 0 --hold 2 --chains 0x1
+.venv/bin/beam_control_client panel                     # exits 1 unless ok
+.venv/bin/beam_control_client telemetry t.tlog          # drain (clears unread), resumes after last record
+.venv/bin/beam_control_client telemetry t.tlog --follow # keep draining every second
+.venv/bin/telemetry_decode t.tlog                       # readable; --snapshots, --csv OUT
+
+# schedule from CSV
+.venv/bin/beam_control_client schedule --csv host/examples/schedule_example_offset.csv --timebase offset --chains 0x1
+# sweep schedule with a point-steer in the middle
+.venv/bin/beam_control_client schedule --sweep -30 30 0.6 --duration 20 & sleep 5; .venv/bin/beam_control_client steer 10 0 --hold 2; wait
+
+# ===========================================================================
+# COLONY -- PTP
+# ===========================================================================
+
+# host grandmaster
+./host/scripts/ptp/gm.sh
+# watch PTP packets on the Arty's link
+sudo tcpdump -i enx6c6e07552e19 -e ether proto 0x88f7
