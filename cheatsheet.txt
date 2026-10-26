@@ -74,10 +74,16 @@ make -C multichip_tb clean
 
 # after a pull that moves files or renames commands: submodules + .venv/bin commands
 ./init.sh
+# just the venv, after adding/renaming a command or dependency in pyproject.toml
+# (editable install, so plain code edits need nothing); extras: 'host/python[plot]', '[lab]'
+.venv/bin/pip install -e host/python
 # Arty Z7: build + load (add --fresh after init.sh to drop the build cache)
 cmake --workflow --preset arty-load
 # Arty with the health monitor on chain 0 only (bench has FEMs on chain 0; else ok=false)
 cmake --preset arty -DBCS_MONITOR_CHAINS=0x1 && cmake --workflow --preset arty-load
+# Arty for the lab panel (bench 4x6 grid, 10 GHz) instead of halo; it sticks until set back
+cmake --preset arty -DBCS_PANEL=lab && cmake --workflow --preset arty-load
+cmake --preset arty -DBCS_PANEL=halo && cmake --workflow --preset arty-load
 # customer build: no debug port
 cmake --preset arty -B build-arty-customer -DBCS_DEBUG=OFF
 # one target: configure + build (cmake --list-presets=all for the rest)
@@ -115,28 +121,58 @@ interfaces/generate.sh --check
 
 # setup + steer + commit in one go
 .venv/bin/debug_client setup-steer 30 45 --n 6 --load-tables
-# manual steer + verify, one run each (verify needs the setup's table options; default grid is 4 2)
+# manual steer + verify, one run each (verify needs the setup's table options; default panel is lab)
 .venv/bin/python host/scripts/steer_sweep.py --setup-only
 .venv/bin/debug_client --chains 0x1 steer 30 90
 .venv/bin/debug_client --chains 0x1 commit
-.venv/bin/debug_client --chains 0x1 verify 30 90 --grid 4 6
+.venv/bin/debug_client --chains 0x1 verify 30 90 --panel lab
 
 # ===========================================================================
 # COLONY -- automated HW checks (exit 1 on any fail)
 # ===========================================================================
 
-# steer 10 points on chain 0 (4x6 grid), check readback vs the model
+# steer 10 points on chain 0 (lab panel, 4x6 grid), check readback vs the model
 .venv/bin/python host/scripts/steer_sweep.py
-.venv/bin/python host/scripts/steer_sweep.py --halo --taper uniform
+.venv/bin/python host/scripts/steer_sweep.py --panel halo --taper uniform
 .venv/bin/python host/scripts/steer_sweep.py --point 30 45 --point 0 0 --dwell 5 --show
 # against the node's own boot tables (HALO, taylor20, flat cal)
-.venv/bin/python host/scripts/steer_sweep.py --no-setup --halo
+.venv/bin/python host/scripts/steer_sweep.py --no-setup --panel halo
 
 # FEM fault injection: recovers first if needed, then checks health + customer unread/ok
 .venv/bin/python host/scripts/fem_fault.py desync   --chains 0x1
 .venv/bin/python host/scripts/fem_fault.py desync   --chains 0x1 --recover
 .venv/bin/python host/scripts/fem_fault.py brownout --chains 0x1
 .venv/bin/python host/scripts/fem_fault.py corrupt  --chains 0x1 --recover
+
+# schedule appends (ICD §7.2): resend/gap/FULL/BUSY/DONE/aborted, then 3000 points streamed (~20 s)
+.venv/bin/python host/scripts/schedule_append.py --chains 0x1
+
+# ===========================================================================
+# COLONY -- calibration check (BCS_CAL build + steer_sweep --cal)
+# ===========================================================================
+
+# BCS_PANEL=lab alone builds FLAT tables; the cal CSV only goes in with BCS_CAL.
+# lab_example.csv is made-up values (FEM2 p1, FEM3 p0, FEM5 p3 corrected) -- fine for this test.
+# Run from colony/: cmake stores the relative path as an absolute one.
+
+# 1. build + load the lab panel with the calibration baked in (sticks until step 5)
+cmake --preset arty -DBCS_PANEL=lab -DBCS_CAL=host/examples/cal/lab_example.csv && cmake --workflow --preset arty-load
+#    the build prints "Array tables: panel lab, cal .../lab_example.csv"
+
+# 2. check the node's OWN boot tables against the calibrated model -- should PASS
+#    (no table write needed: the node loads its baked-in calibrated tables at boot, taylor20;
+#    run 2-3 before 4 or after a reboot, and add --taper T if an ArraySetup changed it)
+.venv/bin/python host/scripts/steer_sweep.py --no-setup --panel lab --cal host/examples/cal/lab_example.csv
+
+# 3. same without --cal -- should FAIL on the corrected channels (proves the cal is in)
+.venv/bin/python host/scripts/steer_sweep.py --no-setup --panel lab
+
+# 4. sweep that loads its own calibrated tables over the debug port (replaces the node's
+#    until reboot / ArraySetup); works on a flat build too
+.venv/bin/python host/scripts/steer_sweep.py --panel lab --cal host/examples/cal/lab_example.csv
+
+# 5. back to flat tables
+cmake -U BCS_CAL build-arty && cmake --workflow --preset arty-load
 
 # ===========================================================================
 # COLONY -- customer API (beam_control_client)
