@@ -77,34 +77,36 @@ make -C multichip_tb clean
 # just the venv, after adding/renaming a command or dependency in pyproject.toml
 # (editable install, so plain code edits need nothing); extras: 'host/python[plot]', '[lab]'
 .venv/bin/pip install -e host/python
-# Arty Z7: build + load (add --fresh after init.sh to drop the build cache)
-cmake --workflow --preset arty-load
+# Bazel flags last one command only: repeat them, or make the bench's stick (git ignores user.bazelrc)
+printf 'build --config=lab --monitor_chains=0x1\n' >> user.bazelrc
+# Arty Z7: build + load (halo panel, flat tables, unless user.bazelrc says otherwise)
+bazel run //device/apps/beam_control_server/boards/arty_z7:load
 # Arty with the health monitor on chain 0 only (bench has FEMs on chain 0; else ok=false)
-cmake --preset arty -DBCS_MONITOR_CHAINS=0x1 && cmake --workflow --preset arty-load
-# Arty for the lab panel (bench 4x6 grid, 10 GHz) instead of halo; it sticks until set back
-cmake --preset arty -DBCS_PANEL=lab && cmake --workflow --preset arty-load
-cmake --preset arty -DBCS_PANEL=halo && cmake --workflow --preset arty-load
+bazel run //device/apps/beam_control_server/boards/arty_z7:load --monitor_chains=0x1
+# Arty for the lab panel (bench 4x6 grid, 10 GHz) instead of halo
+bazel run //device/apps/beam_control_server/boards/arty_z7:load --config=lab --monitor_chains=0x1
+# load, and leave CPU0 halted at the entry point for a debugger
+bazel run //device/apps/beam_control_server/boards/arty_z7:debug
 # customer build: no debug port
-cmake --preset arty -B build-arty-customer -DBCS_DEBUG=OFF
-# one target: configure + build (cmake --list-presets=all for the rest)
-cmake --preset arty && cmake --build --preset arty --target debug_beam_control_server_arty-z7
+bazel build //device/apps/beam_control_server/boards/arty_z7:beam_control_server_arty-z7 --config=customer
 # H755: beam control server on CM7, park on CM4 (no FPGA, so only debug_client led works)
-cmake --workflow --preset h755-flash
+bazel run //device/apps/beam_control_server/boards/nucleo_h755zi:flash
+# every image, both boards and the Pi lab servers (first time builds gRPC: ~6 min, cached after)
+bazel build //...
 
 # ===========================================================================
 # COLONY -- tests / codegen (no hardware)
 # ===========================================================================
 
-# roguebeam + beamforming model unit tests (~3 s)
-(cd host/python && ../../.venv/bin/python -m unittest discover -s tests -t .)
-# HALO pattern consistency (needs pip install -e 'host/python[plot]')
-.venv/bin/python -m unittest roguebeam.beamforming_model.pattern_visualize.test_consistency
+# every test (first time builds gRPC for the lab servers: ~6 min, cached after)
+bazel test //...
+# roguebeam + beamforming model unit tests, and HALO pattern consistency (no pip install needed)
+bazel test //host/python:all
 # firmware host tests
-device/apps/beam_control_server/test/run.sh
-device/libs/ptp/test/run.sh
+bazel test //device/apps/beam_control_server/test/... //device/libs/ptp/test/...
 # after editing a .fbs: regenerate C++/Python, or just check they match
-interfaces/generate.sh
-interfaces/generate.sh --check
+bazel run //interfaces:generate
+bazel test //interfaces/... //host/python:generated_test
 
 # ===========================================================================
 # COLONY -- debug port (debug_client)
@@ -151,13 +153,15 @@ interfaces/generate.sh --check
 # COLONY -- calibration check (BCS_CAL build + steer_sweep --cal)
 # ===========================================================================
 
-# BCS_PANEL=lab alone builds FLAT tables; the cal CSV only goes in with BCS_CAL.
+# --config=lab alone builds FLAT tables; the cal CSV only goes in with --cal.
 # lab_example.csv is made-up values (FEM2 p1, FEM3 p0, FEM5 p3 corrected) -- fine for this test.
-# Run from colony/: cmake stores the relative path as an absolute one.
+# A unit's own cal: copy it into cal/ (git ignores it there) and use --cal=//cal:<file>.csv
 
-# 1. build + load the lab panel with the calibration baked in (sticks until step 5)
-cmake --preset arty -DBCS_PANEL=lab -DBCS_CAL=host/examples/cal/lab_example.csv && cmake --workflow --preset arty-load
-#    the build prints "Array tables: panel lab, cal .../lab_example.csv"
+# 1. build + load the lab panel with the calibration baked in
+bazel run //device/apps/beam_control_server/boards/arty_z7:load --config=lab --monitor_chains=0x1 --cal=//host/examples/cal:lab_example.csv
+#    when the tables change, the build prints "Array tables: panel lab, cal host/examples/cal/lab_example.csv"
+#    then recover chain 0 (the reload leaves its FEMs out of step)
+.venv/bin/debug_client recover --chains 0x1
 
 # 2. check the node's OWN boot tables against the calibrated model -- should PASS
 #    (no table write needed: the node loads its baked-in calibrated tables at boot, taylor20;
@@ -171,8 +175,8 @@ cmake --preset arty -DBCS_PANEL=lab -DBCS_CAL=host/examples/cal/lab_example.csv 
 #    until reboot / ArraySetup); works on a flat build too
 .venv/bin/python host/scripts/steer_sweep.py --panel lab --cal host/examples/cal/lab_example.csv
 
-# 5. back to flat tables
-cmake -U BCS_CAL build-arty && cmake --workflow --preset arty-load
+# 5. back to flat tables: the same load without --cal
+bazel run //device/apps/beam_control_server/boards/arty_z7:load --config=lab --monitor_chains=0x1
 
 # ===========================================================================
 # COLONY -- customer API (beam_control_client)
