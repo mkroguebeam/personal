@@ -1,0 +1,154 @@
+# VCK190 JTAG bring-up + LED blink design (Vivado 2026.1).
+# Build/program commands run from the tutorial dir, on branch vck190-jtag-boot-2026.1:
+# radar-processor sections at the bottom run from ~/work/radar-processor instead.
+cd ~/Vivado-Design-Tutorials/Versal/Boot_and_Config/vck190_tutorials/vck190_jtag_boot
+# Select the board by name (the Versal is the only one on the bench), not by target index
+# (the Arty Z7 and CMOD-S7 share the hw_server and the order moves around).
+
+# ===========================================================================
+# ONE-TIME HOST SETUP
+# ===========================================================================
+
+# cable drivers (udev rules); replug every JTAG cable afterwards
+cd ~/tools/Xilinx/2026.1/Vivado/data/xicom/cable_drivers/lin64/install_script/install_drivers && sudo ./install_drivers
+sudo udevadm control --reload-rules
+
+# ===========================================================================
+# BENCH
+# ===========================================================================
+
+# switches (power off first): SW1[1:4] = ON ON ON ON (JTAG boot), SW11[1:4] = ON OFF OFF OFF (SC boots from SD)
+# 12 V into J16, USB-C into J207, then SW13 on; all power-good LEDs should light
+
+# Versal UART0 -- PLM boot log (only prints while a PDI loads; open it BEFORE programming)
+picocom -b 115200 /dev/serial/by-id/usb-Xilinx_VCK190_*-if01-port0
+# Versal UART1 (unused by this design)
+picocom -b 115200 /dev/serial/by-id/usb-Xilinx_VCK190_*-if02-port0
+# system controller console (probably -- not checked yet)
+picocom -b 115200 /dev/serial/by-id/usb-Xilinx_VCK190_*-if03-port0
+
+# ===========================================================================
+# IS THE BOARD UP?
+# ===========================================================================
+
+# USB: should print Xilinx / VCK190 / 622314160492
+lsusb -d 0403:6011 -v 2>/dev/null | grep -E 'iManufacturer|iProduct|iSerial'
+# JTAG chain: VCK190 cable with arm_dap + xcvc1902 (idcode 14ca8093) under it
+xsdb -eval 'connect; puts [jtag targets]; puts [targets]; disconnect'
+# status registers: VCC_*_DETECTED all 1, BOOT_MODE 0000, PMC_SCAN_CLEAR_PASS 1, BOOTROM errors 0
+# DONE is 0 before a PDI and 1 after; PPLL_ERROR is 1 until a PDI sets up the PLLs, then 0
+vivado -mode batch -nojournal -nolog -source vck190_regs.tcl | grep '^REGISTER'
+
+# ===========================================================================
+# BUILD (~4 min on 16 cores)
+# ===========================================================================
+
+# block design, synth, impl, PDI -> runs/project_1.runs/impl_1/design_1_wrapper.pdi, XSA -> jtagboot_es1.xsa
+vivado -mode batch -nojournal -log build.log -source Scripts/run.tcl
+grep -E '^(ERROR|CRITICAL WARNING)' build.log                                   # should print nothing
+grep 'Estimated Timing Summary' runs/project_1.runs/impl_1/runme.log           # WNS/WHS positive
+# start over (run.tcl won't reuse an existing project)
+rm -rf runs .Xil build.log jtagboot_es1.xsa
+
+# ===========================================================================
+# PROGRAM
+# ===========================================================================
+
+# reset + load; DS1 (DONE) on, PL LEDs counting. The rst -system is needed whenever a
+# design is already running (else: PLM Error Major 0x302 Minor 0x4001)
+xsdb -eval 'connect; targets -set -filter {name =~ "Versal*"}; rst -system; after 2000; device program runs/project_1.runs/impl_1/design_1_wrapper.pdi'
+# PLM boot log over JTAG, when the UART wasn't open
+xsdb -eval 'connect; targets -set -filter {name =~ "Versal*"}; puts [plm log]; disconnect'
+# the design is volatile: a power cycle clears it, rerun the program line above
+
+# ===========================================================================
+# RADAR-PROCESSOR -- setup   (from ~/work/radar-processor, main; all Bazel now, no Makefile)
+# ===========================================================================
+
+./init.sh                                                         # once after cloning: installs Bazel, checks out ext/rtl-lib
+# host adapter cabled to the VCK190's GEM0 RJ45 (board is 10.0.0.2)
+sudo ip addr add 10.0.0.1/24 dev enx00e04c6810e4
+
+# ===========================================================================
+# RADAR-PROCESSOR -- host simulator + display (no board)
+# ===========================================================================
+
+bazel run //host:display -- --open                                # terminal 1: collector; radar list in the browser (:8080)
+bazel run //host:sim                                              # terminal 2: one simulated radar at the real look rate
+bazel run //host:sim -- --stare                                   # ... beam held at boresight
+bazel run //host:sim_scene -- host/scenes/difficult.toml          # ... starting with another scene
+bazel run //host:sim2                                             # ... two radars (127.0.0.2, 127.0.0.3)
+# sweep a scene/setting and score it, against the running collector (sim or board); --out keeps results in the checkout
+bazel run //host:sweep -- host/sweeps/pd_vs_velocity.toml --out $PWD/build/sweeps/pd_vs_velocity
+
+# ===========================================================================
+# RADAR-PROCESSOR -- 3-D view sites + terrain   (mak/elevation until merged)
+# ===========================================================================
+
+# where each radar stands + the places named on the ground: host/sites.toml (default site: seattle)
+bazel run //host:make_site                                        # terrain for every site missing or moved in sites.toml (~3 min, 7 MB, needs internet)
+bazel run //host:make_site -- seattle                             # make one site again
+bazel run //host:display -- --open --sites ~/my_sites.toml        # collector with another sites file
+# views straight from the address bar (view= overview|top|side|radar|toward; ground= digital|photo)
+xdg-open 'http://localhost:8080/radar/127.0.0.1?view=top&ground=photo'
+# screenshot without touching a running collector: a sim + collector on spare ports
+bazel run //host:sim -- --port 5031 &                             # stop it after: kill %1
+bazel run //host:display -- --port 5031 --http 8131 --screenshot /tmp/view.png --radar '127.0.0.1?view=overview' --after 60
+
+# ===========================================================================
+# RADAR-PROCESSOR -- demo mode + videos   (mak/demo_mode until merged)
+# ===========================================================================
+
+# demo mode: the "demo mode" link top right of a radar's page, or ?present=1 (Controls = side panel back)
+xdg-open 'http://localhost:8080/radar/10.0.0.2?present=1'
+# show scene (3 clear targets: drone, business jet, fast jet; 60 s loop): Controls > take control > scene "show"; or start the sim on it
+bazel run //host:sim_scene -- host/scenes/show.toml
+# 3-D view keys: 1-5 set views, Tab next track (followed), Esc let go; Auto button = camera moves itself when idle
+# record the board (or a sim) while it plays the show scene: writes DIR/<radar>.udp
+bazel run //host:display -- --open --record $PWD/build/rec
+# website video loop (14 s, 1080p, flat ground, no map data): DIR/clip.mp4, clip.webm, poster.jpg
+bazel run //host:render_clip -- --recording build/rec/10.0.0.2.udp --out ~/clips/board     # from the board's recording
+bazel run //host:render_clip -- --scene host/scenes/show.toml --out ~/clips/show           # from the simulator (~3 min more)
+bazel run //host:render_clip -- --scene host/scenes/show.toml --save build/show.udp --out ~/clips/show   # ... and keep the run
+# options: --at 26 (scene time it starts) --seconds 14 --size 1920x1080 --title "..." --detections (orange dots too)
+#          --terrain (site + its credit line)  --shots static (still camera behind the radar; default: orbit)
+
+# ===========================================================================
+# RADAR-PROCESSOR -- checks (no license, no hardware)
+# ===========================================================================
+
+bazel test //...                                                  # register maps, generated files, lint, slang, format, host check
+bazel test //host:hostcheck                                       # seconds: kernel model + numpy cross-check
+bazel test //host:score_scan //host:score_stare                   # scored 20 s runs, ~1.5 min each (nightly)
+bazel test //host:score_show                                      # the show scene's 60 s loop, ~4 min (nightly)
+bazel run //:generated                                            # after editing common/*.toml or an .rdl: rewrite generated files
+bazel run @rtl_lib//tools:verible_format -- FILE.sv               # format one RTL file
+
+# ===========================================================================
+# RADAR-PROCESSOR -- PL benches (Questa on hpc-eda-01 via --config=hpc)
+# ===========================================================================
+
+bazel test --config=hpc //device/pl/tb:quick                      # what a PR runs, a few minutes
+bazel test --config=hpc //device/pl/tb:smoke                      # each bench once, ~15 min
+bazel test --config=hpc //device/pl/tb:regress                    # smoke + every stall row (nightly)
+bazel query 'tests(//device/pl/tb:regress)'                       # list the rows
+bazel test --config=hpc //device/pl/tb:cfar_regress_3             # one row
+bazel test --config=hpc --test_arg=+in_gap=30 //device/pl/tb:mf_smoke   # one-off plusargs (knobs: top of each *_tb.sv)
+bazel test --config=hpc --seed=5 //device/pl/tb:cfar_smoke        # another seed
+bazel test --config=hpc --config=waves //device/pl/tb:cfar_smoke  # record waves; prints the command to open them
+bazel test --config=hpc --cache_test_results=no //device/pl/tb:smoke   # really rerun
+bazel run //device/pl/tb:mf_smoke -- +in_gap=30 +out_bp=50        # one bench live, here (needs local Questa)
+bazel test --config=hpc //device/pl/rtl:qlint                     # Questa lint of every kernel
+less bazel-testlogs/device/pl/tb/cfar_smoke/test.log              # a bench's Questa log
+
+# ===========================================================================
+# RADAR-PROCESSOR -- VCK190 build + run   (Vivado/Vitis on matt-desktop; elsewhere from the cache)
+# ===========================================================================
+
+bazel build //device:boot_bin                                     # BOOT.BIN, ~25 min from nothing (A72 app change: 1-2 min)
+bazel test //device:link_check                                    # link vs system.cfg + reg docs, timing, utilization
+bazel run //device:ooc_report                                     # each kernel alone: utilization + timing, ~11 min
+bazel run //device:ooc_report --//device:ooc_part=xczu3eg-sbva484-1-e --//device:ooc_period=4.0   # ... on another part/clock
+# open UART0 first (picocom line above), then:
+bazel run //host:display -- --open                                # terminal 1: collector + browser display
+bazel run //device:run_jtag                                       # terminal 2: rst -system, load BOOT.BIN over JTAG

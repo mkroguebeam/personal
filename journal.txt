@@ -1,12 +1,27 @@
 Todo:
-Make client server interface seem new (no need for backward compat)
-Point telemetry records to flash
+
+Colony:
 Boot time recovery? what is sclk doing at reset?
-Bazel!
-set up nightly regression
+
+CI/Infrastructure
 set up merge gate
-Boot.bin 
-GIT Hash in register
+make sure bazel command can spit out the e.g. vrun command
+matt-desktop -> better name
+
+Radar Processor:
+Slow down ethernet traffic and warn user when frames are too big
+
+Radar SIM:
+Power numbers
+save simulation results
+
+Once HALO board is back:
+Boot from flash
+Secure boot
+Point telemetry records to flash
+Boot ID in flash for telemetry
+linux?
+
 
 Week 1 (ending Sept 18)
 Simulated a daisy master with several FEMs
@@ -49,12 +64,48 @@ daisy master recovery state machine
 daisy master fault inject recovery scripts
 zu1cg build/power estimation
 external trx
-steer_sweep_test should use calibration data 
+steer_sweep_test uses calibration data 
 Telemetry plan in colony (remove fem health check from user interface, add something else)
 Make radar bench gate tests MUCH smaller
 Eastern Ukraine Map
 Display radar sim area
 
 
+Week 7 (Ending Oct 30)
+Software ICD
+Test schedule appends
+Migrate to bazel
+reset protocol numbers
+light blink on VCK190
+Radar receive processor and viewer on VCK190
 
 
+Week 8 (Ending Nov 7)
+Sector Scanning Radar processor
+Radar Transmit chirp processor
+Radar Scene generator
+Radar processor python api
+Daisy master power estimator
+bazel build colony fpgas
+
+
+Week 9 (Ending Nov 13)
+RBE to run sims on HPC
+CI regression
+16GHz seeker radar w blind zone
+Monopulse (sum/difference search/tracking)
+Working CI for colony, atlas_digital
+
+Week 10(Ending Nov 20)
+CI for radar processor
+ 
+investigate and fix maps not rendering in network sim
+cleaner nightly CI schedules
+
+
+Week 11(Ending Nov 27)
+Github
+STAP scenes and flying radar
+
+Week 12 (Ending December 4)
+Looking into STAP noise at low elevation.

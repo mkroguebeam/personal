@@ -1,4 +1,4 @@
-# fpaa commands run from ~/work/fpaa, colony commands from ~/work/colony.
+# colony commands run from ~/work/colony (the FPGA design is device/pl/), rtl-lib's from ~/work/rtl-lib.
 # Debug port is 192.168.4.20:42021 (debug_client's default when no host given).
 
 # ===========================================================================
@@ -15,72 +15,117 @@ picocom -b 115200 /dev/serial/by-id/usb-Digilent_Digilent_Adept_USB_Device_00301
 cd /cluster/projects/digital/halo_abf/morsucci/cmod_s7 && vivado -mode batch -source cmod_s7_flash.tcl
 
 # ===========================================================================
-# FPAA -- abf_v1_digital (FEM RTL)
+# PL -- daisy_master   (benches are Bazel tests on Questa: manual, so //... skips them)
 # ===========================================================================
 
-# FEM bench, every test
-make -C abf_v1_digital abf_v1_digital_tb
+bazel test //device/pl/daisy_master:smoke                            # one of every bench + both board tops, ~10 s -- while iterating
+bazel test //device/pl/daisy_master:regress                          # every bench (36) + board tops
+bazel test //device/pl:regress                                       # all of device/pl: daisy_master + multichip_tb (51)
+bazel query 'tests(//device/pl/daisy_master:regress)'                # list the benches (named after their config)
+bazel test //device/pl/daisy_master:top_cd8_dd256                    # one bench
+bazel test --config=waves //device/pl/daisy_master:top_cd8_dd256     # record waves; prints the visualizer command to open them
+bazel run //device/pl/daisy_master:top_cd8_dd256 -- --gui            # one bench live in Visualizer
+bazel test --cache_test_results=no //device/pl/daisy_master:smoke    # rerun even though nothing changed
+less bazel-testlogs/device/pl/daisy_master/top_cd8_dd256/test.log    # a bench's Questa log
+# another geometry: add a row to device/pl/daisy_master/BUILD.bazel (knobs and defaults in benches.bzl)
+
+# after editing daisy_csr.rdl: rewrite the C, Python and SV register maps (bazel test //... fails until you do)
+bazel run //device/pl/daisy_master:sw_map
+# after changing the golden model: rewrite src/bf_sin_rom.mem
+bazel run //device/pl/daisy_master:bf_sin_rom
+# register map as HTML (open /tmp/daisy_csr_html/index.html through a web server: python3 -m http.server -d /tmp/daisy_csr_html)
+bazel run @rtl_lib//tools:peakrdl -- html $PWD/device/pl/daisy_master/daisy_csr.rdl -o /tmp/daisy_csr_html
+
+# Arty bitstream: from the cache if CI built these sources, else Vivado (~3.5 min); :load uses it
+bazel build //device/pl/daisy_master/board/arty_z7:bitstream
+bazel build //device/pl/daisy_master/board/arty_z7:bitstream --output_groups=reports   # + timing, utilization, Vivado's log
+bazel build //device/pl/daisy_master/board/arty_z7:bitstream --output_groups=id        # its ID (debug_client link reads it back)
+# ZU1CG utilization/timing build, through route (no bitstream: no board yet); reports in bazel-bin/.../zu1cg/
+bazel build //device/pl/daisy_master/board/zu1cg:route
+
+# ===========================================================================
+# PL -- multichip_tb   (daisy_master against 4 real FEMs; needs ./init.sh --rtl for ext/abf_v1_digital)
+# ===========================================================================
+
+bazel test //device/pl/multichip_tb:regress                          # all 13
+bazel test //device/pl/multichip_tb:multichip_reg                    # 1: per-FEM register write + readback
+bazel test //device/pl/multichip_tb:multichip_gbu                    # 2: dual-beam GBU refresh, SC trigger
+bazel test //device/pl/multichip_tb:multichip_trig                   # 3: same refresh via the ext_trig_mode pin
+bazel test //device/pl/multichip_tb:multichip_bf                     # 4: tables, FPGA-computed steers, readback
+bazel test //device/pl/multichip_tb:multichip_recover                # 5: desync, watchdog cut, brownout, recovered
+bazel test //device/pl/multichip_tb:multichip_trx                    # 6: external T/R input under traffic
+bazel test //device/pl/multichip_tb:multichip_all                    # all six in one run
+bazel test //device/pl/multichip_tb:multichain                       # 4 chains x 1 FEM, all engines at once
+bazel test //device/pl/multichip_tb:client_fem_check                 # replay debug_client fem-check (also _link _fem_peek _fem_poke _steer)
+bazel test --config=waves //device/pl/multichip_tb:multichip_gbu     # record waves
+# after changing debug_client or DaisyMaster: refresh the readable copies in traces/ (the tests use fresh ones anyway)
+bazel run //device/pl/multichip_tb:traces
+
+# ===========================================================================
+# PL -- on the simulation server, hpc-eda-01   (--config=hpc: any PL bench command above; ~/hosting/infra/rbe/README.md)
+# ===========================================================================
+
+bazel test --config=hpc //device/pl/daisy_master:smoke               # smoke there, 3 at a time; results shared with everyone
+bazel test --config=hpc //device/pl:regress                          # all 51 there, ~30 s
+bazel test --config=hpc --cache_test_results=no //device/pl/daisy_master:smoke   # really rerun them there
+bazel test --config=hpc --config=waves //device/pl/daisy_master:ring_d16         # waves recorded there, downloaded here
+# open those waves (from ~/work/colony; any bench: swap the package/bench in the path)
+/cluster/tools/questa/linux_x86_64/questasim/bin/visualizer -designfile bazel-testlogs/device/pl/daisy_master/ring_d16/test.outputs/design.bin -wavefile bazel-testlogs/device/pl/daisy_master/ring_d16/test.outputs/qwave.db &
+
+# server status, and its logs (worker: one line per test it ran; also -storage -scheduler -runner)
+ssh hpc-eda-01.corp 'systemctl is-active colony-rbe-{storage,scheduler,runner,worker}'
+ssh hpc-eda-01.corp 'journalctl -u colony-rbe-worker -n 20 --no-pager -o cat'
+# full check: services healthy, Questa runs as colony-rbe, seats + expiry (asks for your sudo password)
+ssh -t hpc-eda-01.corp 'sudo ~/colony-rbe/setup_hpc.sh --check'
+# after changing rbe/ in infra (~/hosting/infra/rbe): copy it over, apply (rewrites configs, restarts the services), check
+rsync -a --delete ~/hosting/infra/rbe/ hpc-eda-01.corp:colony-rbe/ && ssh -t hpc-eda-01.corp 'sudo ~/colony-rbe/setup_hpc.sh'
+# restart / stop all of it
+ssh -t hpc-eda-01.corp 'sudo systemctl restart colony-rbe.target'
+ssh -t hpc-eda-01.corp 'sudo systemctl stop colony-rbe.target'
+# Questa seats in use, and expiry (EVAL licenses expire 26-Nov-2026)
+ssh hpc-eda-01.corp '/opt/Siemens/LicenseServer/lmutil lmstat -c 29000@hpc-eda-01.corp -f QoneSim'
+ssh hpc-eda-01.corp '/opt/Siemens/LicenseServer/lmutil lmstat -i -c 29000@hpc-eda-01.corp' | grep -E 'Qone|msimviewer'
+
+# ===========================================================================
+# FEM RTL -- ext/abf_v1_digital   (the ASIC repo as a submodule: changes are commits there)
+# ===========================================================================
+
+make -C ext/abf_v1_digital abf_v1_digital_tb                         # FEM bench, every test (Questa)
 # one test, longer chain (tests: scratch_rw sc_mode sc_trig_simple gbus ext_trig break_recovery ...)
-make -C abf_v1_digital abf_v1_digital_tb TEST=scratch_rw N_DEVICES=4
-# regenerate the register HTML docs
-cd ~/work/fpaa/abf_v1_digital && source ../.venv/bin/activate && make register_docs
+make -C ext/abf_v1_digital abf_v1_digital_tb TEST=scratch_rw N_DEVICES=4
+# register map as HTML, into /tmp/abf_html
+bazel run @rtl_lib//tools:peakrdl -- html $PWD/ext/abf_v1_digital/regblock/regblock_udps.rdl $PWD/ext/abf_v1_digital/abf_v1_regfile.rdl -o /tmp/abf_html
 
 # ===========================================================================
-# FPAA -- fifo
+# rtl-lib -- fifo   (from ~/work/rtl-lib; colony takes a change once it is tagged and the submodule moves)
 # ===========================================================================
 
-make -C fifo lint                                     # lint both FIFOs
-make -C fifo sim                                      # cut-through FIFO bench
-make -C fifo async                                    # dual-clock FIFO bench
-make -C fifo async AD=8 WRP=10000 RDP=7300 RDPH=1900  # dual-clock, other depth/periods (ps)
-make -C fifo regress                                  # both matrices
-
-# ===========================================================================
-# FPAA -- daisy_master   (any sim target: WAVES=1 then `make view`, GUI=1, SIM=verilator)
-# ===========================================================================
-
-make -C daisy_master lint                      # lint the RTL
-make -C daisy_master smoke                     # one of everything, <1 min -- use while iterating
-make -C daisy_master sim                       # full-master bench, default geometry
-make -C daisy_master sim CD=4 DD=192 CT=1      # other FIFO depths / cut-through
-make -C daisy_master sim NCH=16 RS=1           # 16 chains, FIFOs + ring in block RAM
-make -C daisy_master sim AXBP=50               # AXI back-pressure, % per clock
-make -C daisy_master engine NFEM=8 DIV=24      # tx engine alone, 8 FEMs, 2 MHz sclk
-make -C daisy_master regress                   # config matrix
-make -C daisy_master regress_all               # Questa then Verilator (nightly)
-make -C daisy_master register_docs             # register map HTML into html_doc/
-make -C daisy_master arty                      # Arty Z7 bitstream
-make -C daisy_master arty_prog                 # program the Arty over JTAG
-
-# ===========================================================================
-# FPAA -- multichip_tb   (daisy_master_top against real FEMs; tests run alone or together)
-# ===========================================================================
-
-make -C multichip_tb sim                       # all five tests, the regression
-make -C multichip_tb sim_reg                   # 1: per-FEM register write + readback
-make -C multichip_tb sim_gbu                   # 2: dual-beam GBU refresh, SC trigger
-make -C multichip_tb sim_trig                  # 3: same refresh via ext_trig_mode pin
-make -C multichip_tb sim_bf                    # 4: tables, FPGA-computed steers, readback
-make -C multichip_tb sim_recover               # 5: desync, watchdog cut, brownout, recovered
-make -C multichip_tb sim_multichain            # 4 chains x 1 FEM, all engines at once
-make -C multichip_tb sim_client                # replay colony's debug_client fem-check
-make -C multichip_tb sim_gbu WAVES=1           # record waves, then `make -C multichip_tb view`
-make -C multichip_tb sim_reg VERBOSE=1         # print passing checks too
-make -C multichip_tb clean
+bazel test //blocks/fifo:fifo_cut_through_test                       # cut-through FIFO bench (Questa)
+make -C blocks/fifo async                                            # dual-clock FIFO bench
+make -C blocks/fifo async AD=8 WRP=10000 RDP=7300 RDPH=1900          # dual-clock, other depth/periods (ps)
+make -C blocks/fifo regress                                          # both matrices
 
 # ===========================================================================
 # COLONY -- build / flash
 # ===========================================================================
 
-# after a pull that moves files or renames commands: submodules + .venv/bin commands
+# after a pull that moves files or renames commands: ext/rtl-lib, Bazel's sandbox profile, .venv/bin commands
 ./init.sh
-# just the venv, after adding/renaming a command or dependency in pyproject.toml
-# (editable install, so plain code edits need nothing); extras: 'host/python[plot]', '[lab]'
-.venv/bin/pip install -e host/python
+# ... plus device/pl's extras: ext/abf_v1_digital (multichip_tb); reports Questa and Vivado
+./init.sh --rtl
+# just the venv, after adding/renaming a command in pyproject.toml (all extras are in it;
+# host/python/src is on its path, so plain code edits need nothing)
+bazel run //tools:venv
+# after adding a dependency to pyproject.toml: relock, then rebuild the venv
+bazel run //host/python:requirements.update && bazel run //tools:venv
 # Bazel flags last one command only: repeat them, or make the bench's stick (git ignores user.bazelrc)
 printf 'build --config=lab --monitor_chains=0x1\n' >> user.bazelrc
-# Arty Z7: build + load (halo panel, flat tables, unless user.bazelrc says otherwise)
+# Arty Z7: build + load (halo panel, flat tables, unless user.bazelrc says otherwise); also programs the
+# daisy_master bitstream for this checkout (from the cache when CI built it) and prints its ID
 bazel run //device/apps/beam_control_server/boards/arty_z7:load
+# ... with another bitstream, or the PS alone (no daisy_master)
+bazel run //device/apps/beam_control_server/boards/arty_z7:load -- --bit path/to/other.bit
+bazel run //device/apps/beam_control_server/boards/arty_z7:load -- --bit ""
 # Arty with the health monitor on chain 0 only (bench has FEMs on chain 0; else ok=false)
 bazel run //device/apps/beam_control_server/boards/arty_z7:load --monitor_chains=0x1
 # Arty for the lab panel (bench 4x6 grid, 10 GHz) instead of halo
@@ -91,16 +136,16 @@ bazel run //device/apps/beam_control_server/boards/arty_z7:debug
 bazel build //device/apps/beam_control_server/boards/arty_z7:beam_control_server_arty-z7 --config=customer
 # H755: beam control server on CM7, park on CM4 (no FPGA, so only debug_client led works)
 bazel run //device/apps/beam_control_server/boards/nucleo_h755zi:flash
-# every image, both boards and the Pi lab servers (first time builds gRPC: ~6 min, cached after)
+# every image, both boards and the Pi lab servers (most of it from the shared cache on the office network)
 bazel build //...
 
 # ===========================================================================
 # COLONY -- tests / codegen (no hardware)
 # ===========================================================================
 
-# every test (first time builds gRPC for the lab servers: ~6 min, cached after)
+# every test that needs no Questa, Vivado or hardware (the PL's benches: PL sections above)
 bazel test //...
-# roguebeam + beamforming model unit tests, and HALO pattern consistency (no pip install needed)
+# roguebeam + beamforming model unit tests, and HALO pattern consistency (no .venv needed)
 bazel test //host/python:all
 # firmware host tests
 bazel test //device/apps/beam_control_server/test/... //device/libs/ptp/test/...
@@ -112,7 +157,7 @@ bazel test //interfaces/... //host/python:generated_test
 # COLONY -- debug port (debug_client)
 # ===========================================================================
 
-.venv/bin/debug_client link                    # link check: ID, map version, scratch, 100 MHz clock
+.venv/bin/debug_client link                    # link check: ID, map version, scratch, bitstream ID, 100 MHz clock
 .venv/bin/debug_client fem-check               # FEMs answer on the chain
 .venv/bin/debug_client led slow                # 1 Hz blink (fast = 4 Hz, off = lit only in a handler)
 .venv/bin/debug_client health --chains 0x1     # chain health
