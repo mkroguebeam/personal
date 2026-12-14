@@ -1,16 +1,15 @@
 # Radar processor: FPGA and RF front-end part selection
 
-Proposal, 2026-12-14 (supersedes the 2026-12-02 part selection). Re-evaluates the radar processor
-FPGA and RF front-end architecture now that `scene_gen` is moving to a separate board, weighing
-three shortlisted parts — **ZU9EG**, **RFSoC ZU43DR**, and **Versal RF XCVR1652** — plus
-drop-in and alternative options.
+Proposal, 2026-12-14. Selects the FPGA and RF front-end architecture for the Ku-band radar
+processor board, weighing three shortlisted parts — **ZU9EG**, **RFSoC ZU43DR**, and **Versal RF
+XCVR1652** — plus drop-in and alternative options.
 
 ## In one minute
 
-- **Moving `scene_gen` off-board cuts BRAM by ~31% and DSPs by ~19%.** The 4-channel operating
-  design (Σ, ΔAz, ΔEl, ΔDiag, STAP, beam steering `daisy_master`, housekeeping, and front-end
-  glue, plus Dec 2's +8 BRAM short-pulse ROM) now needs **~153k LUTs, 343 BRAM36, and 1,230
-  DSP48E2** (~1,107 Versal DSP58).
+- **The operating radar fits in ~153k LUTs, 343 BRAM36, and 1,230 DSP48E2** (~1,107 Versal
+  DSP58). That covers four monopulse channels (Σ, ΔAz, ΔEl, ΔDiag), airborne STAP, short terminal
+  pulse support, beam steering (`daisy_master`), housekeeping, and front-end glue. Scene
+  generation lives on a separate board and is not counted here.
 - **Default pick (lowest cost, lowest board risk, clean upgrade path): `XCZU9EG-1FFVC900I` +
   discrete 14-bit IF ADCs/DAC (or a single-chip 4R1T transceiver/MxFE) + modular Ku-band
   up/downconverter.** Baseline uses **56% LUT, 38% BRAM, 49% DSP** at a quoted **$572 / $372**
@@ -34,22 +33,24 @@ drop-in and alternative options.
   `ZU15EG`, `VR1652`, and `VR1602`. If `ZU43DR` quotes near ~$1,000–$1,200 in volume, it becomes
   competitive with `ZU9EG` + external converters; at ~$1,800–$2,400+, `ZU9EG` wins clearly.
 
-## What changed since December 2
+## Radar requirements and scope
 
-Two changes update the resource baseline from the 2026-12-02 write-up:
+The processor drives a **16 GHz Ku-band** (λ = 18.75 mm) airborne monopulse radar
+(`radar-processor/common/radar_params.toml`, `dataflow.md`):
 
-1. **Scene generation moves to its own board.** Removing `scene_gen` takes off **18.4k LUTs, 149
-   BRAM36, and 292 DSPs** — the second-largest BRAM block in the design. The operating radar
-   processor no longer has to carry or swap a built-in test bitstream.
-2. **Short terminal pulse merged (`c04f8cf`, 2026-12-02).** Adding the 64-sample close-range
-   terminal chirp added a second `8192 × 32b` spectrum ROM in `mf` (**+8 BRAM36, 0 DSPs**). STAP
-   range clamping and altitude partitioning (`c99772b`, 2026-12-03) added negligible logic.
-
-Our radar parameters (`radar-processor/common/radar_params.toml`, `dataflow.md`) stay the same:
-**16 GHz Ku-band** carrier (λ = 18.75 mm), **100 MHz** chirp bandwidth, **125 MS/s complex**
-baseband rate, **4 panel quadrants** (A, B, C, D) combined into 3 (or 4 with ΔDiag) monopulse
-lanes, 64-pulse CPIs at 17.25 / 20 / 24 kHz PRFs (shortest CPI = 2.67 ms), and STAP for flying
-platforms.
+- **Waveform:** 100 MHz LFM chirp (512-sample main pulse, plus a 64-sample short terminal pulse
+  for close-range lock), digitized to **125 MS/s complex** baseband (4,608 range bins per pulse).
+- **Coherent processing:** 64-pulse CPIs cycled across three PRFs (17.25, 20, and 24 kHz; shortest
+  CPI = **2.67 ms**, one 3-CPI look = **9.58 ms**).
+- **Channels and clutter cancellation:** **4 panel quadrants** (A, B, C, D) combined into 3 (Σ,
+  ΔAz, ΔEl) or 4 (+ ΔDiag) monopulse lanes, with real-time floating-point **STAP** (3 lanes × 3
+  Doppler bins) to cancel smeared airborne ground clutter, plus 2-D CFAR and **beam steering**
+  (`daisy_master`, 8 FEM chains).
+- **Separate test board:** Built-in scene generation (`scene_gen`) is hosted on its own board, so
+  this FPGA carries only the operating radar chain.
+- **Selection goals:** Comfortable headroom for near-term and future algorithm growth, clean
+  timing closure without fighting congestion, manageable PCB and RF front-end risk, and no
+  overpaying for unused silicon.
 
 ## The picture
 
@@ -73,7 +74,7 @@ Option C: Versal RF XCVR1652 (direct Ku-band sampling, no mixers/LO)
                              (VSVG1596 0.92 mm lidless, DDR5/LPDDR5X only, 22 HDIO)
 ```
 
-Notice what "we will need RF transceivers" means in each case:
+How frequency conversion and data conversion split across the three options:
 
 - On **ZU9EG**, you need **both** Ku-band frequency conversion (16 GHz ↔ IF/sub-6 GHz) **and**
   data conversion (ADCs/DACs or a sub-6 GHz RF transceiver IC over JESD204B/LVDS).
@@ -84,17 +85,19 @@ Notice what "we will need RF transceivers" means in each case:
 - On **VR1652**, both frequency conversion and data conversion move on-chip — at the cost of
   routing 16 GHz RF straight into the FPGA's BGA package.
 
-## FPGA resource budget (without `scene_gen`)
+## FPGA resource budget
 
-Kernel counts are from the 2026-11-30 out-of-context ZU6EG build (`xczu6eg-ffvc900-1-e`, 250 MHz,
-all meeting timing), plus the 2026-12-02 short-pulse ROM (`+8 BRAM36` in `mf`). `daisy_master` is
-the routed ZU1CG array-board build (8 chains of 12 FEMs).
+Kernel counts are measured out of context on a ZU6EG (`xczu6eg-ffvc900-1-e`, 250 MHz,
+2026-11-30, all meeting timing), with the 64-sample short terminal pulse's second `8192 × 32b`
+matched-filter spectrum ROM (`+8 BRAM36`, commit `c04f8cf`) included. `daisy_master` is the
+routed ZU1CG array-board build (8 chains of 12 FEMs, 2026-11-10). Scene generation sits on a
+separate board and is excluded.
 
 | Block | Copies | LUT | BRAM36 | DSP48E2 | Notes |
 | --- | --- | ---: | ---: | ---: | --- |
 | Pulse generator (`pulse_gen`) | 1 | 1.8k | 1 | 2 | Transmit chirp & T/R timing |
 | Combiner | 1 | 1.4k | 0 | 16 | 4 quadrants → Σ, ΔAz, ΔEl (, ΔDiag) |
-| Matched filter (`mf`) | 3 lanes | 24.5k | 193 | 498 | Two 8K FFTs/lane + short-pulse ROM (+8 BRAM) |
+| Matched filter (`mf`) | 3 lanes | 24.5k | 193 | 498 | Two 8K FFTs/lane + main & short-pulse ROMs |
 | Corner turn | 3 lanes | 1.8k | 11 | 1 | Transpose through DDR |
 | Doppler FFT | 3 lanes | 4.8k | 4 | 86 | 64-pt FFT + airborne clutter centring |
 | STAP | 1 | 79.0k | 19 | 416 | 3 lanes × 3 Doppler bins (35k LUTs are LUTRAM) |
@@ -102,9 +105,9 @@ the routed ZU1CG array-board build (8 chains of 12 FEMs).
 | Beam steering (`daisy_master`) | 1 | 6.7k | 19 | 4 | 8 FEM chains (omit if kept on panel ZU1CG) |
 | I2C / SPI / housekeeping (est.) | 1 | ~2.0k | ~2 | 0 | Board, clock, RF front-end control |
 | Front-end links & glue (est.) | 1 | ~15.0k | ~16 | 0 | JESD204B/SFP+ & interconnect (smaller on RFSoC/VR) |
-| **Total, 3 channels (no `scene_gen`)** | | **142.5k** | **278** | **1,032** | |
+| **Total, 3 channels** | | **142.5k** | **278** | **1,032** | |
 | 4th channel, ΔDiag (est.) | +1 lane | +10.0k | +65 | +198 | MF, corner turn, Doppler; STAP stays 3-lane |
-| **Baseline: 4 channels (no `scene_gen`)** | | **152.5k** | **343** | **1,230** | **~1,107 DSP58 on Versal (0.9× measured)** |
+| **Baseline: 4 channels** | | **152.5k** | **343** | **1,230** | **~1,107 DSP58 on Versal (0.9× measured)** |
 
 *On-chip RF glue credit:* on ZU43DR and VR1652, hardened RF-ADC/RF-DAC tiles with built-in DDC/DUC
 replace JESD204B PHY/transport and soft DDCs, trimming the ~15k LUT / 16 BRAM glue row to roughly
@@ -123,8 +126,9 @@ the radar roadmap:
 | **Alternative heavy:** 5th receive lane (sidelobe guard, `NOTES.md`) | +10k | +65 | +198 | **175.5k LUT, 412 BRAM, 1,526 DSP** (needs 5th ADC!) |
 | **Full dual-beam (B1 + B2, rough scale)** | ~+130k | ~+250 | ~+1,000 | **~295k LUT, ~600 BRAM, ~2,300 DSP** |
 
-Micro-Doppler (Option A from the Dec 2 note: CPU reads target range bins out of a 3–4 slot DDR
-cube ring) adds **~0 PL resources** and does not affect FPGA sizing.
+Micro-Doppler (the CPU reads target range bins out of a 3–4 slot DDR corner-turn ring, adding
+1–2 MB of DDR and running the spectrogram/classifier on a spare core or host) adds **~0 PL
+resources** and does not affect FPGA sizing.
 
 ## Part sizing and timing margin
 
@@ -159,13 +163,13 @@ its PL DSPs down to ~60%, at the cost of rewriting `mf` to ≤4096-pt overlap-sa
 ### 1. ZU9EG (`XCZU9EG-1FFVC900I`) — lowest cost, lowest board risk, modular RF
 
 **Sizing and timing:**
-- Without `scene_gen`, the 4-channel baseline lands at **56% LUT, 38% BRAM, 49% DSP** — well
-  inside the green zone. Adding the 20-bit pipeline and STAP's second filter path brings it to
-  **60% LUT, 38% BRAM, 53% DSP**, still comfortable for 250 MHz timing closure on a `-1` part.
+- The 4-channel baseline lands at **56% LUT, 38% BRAM, 49% DSP** — well inside the green zone.
+  Adding the 20-bit pipeline and STAP's second filter path brings it to **60% LUT, 38% BRAM, 53%
+  DSP**, still comfortable for 250 MHz timing closure on a `-1` part.
 - **STAP speed note:** On ZU+ `-1` at 250 MHz, STAP takes ~2.5 ms against the 2.67 ms shortest
-  CPI. With `scene_gen` gone, you have plenty of headroom to either clock STAP's domain at ~280
-  MHz (its OOC slack at 250 MHz was +0.49 ns), add STAP's second filter path (~+90 DSPs, <4% of
-  ZU9EG), or bump to a `-2` speed grade.
+  CPI. There is plenty of headroom to either clock STAP's domain at ~280 MHz (its OOC slack at
+  250 MHz was +0.49 ns), add STAP's second filter path (~+90 DSPs, <4% of ZU9EG), or bump to a
+  `-2` speed grade.
 - **Pin-compatible growth insurance:** `FFVC900` shares an exact footprint with `ZU6EG`, `ZU9CG`,
   `ZU9EG`, and **`ZU15EG`** (341k LUT, 744 BRAM + 112 URAM, 3,528 DSP). If requirements later
   jump to 4-lane STAP or a 5th guard channel, populating `ZU15EG` takes **no PCB respin** (verify
@@ -209,9 +213,9 @@ an analog-to-digital / digital-to-analog stage:
   high-layer-count hybrid RF/digital motherboard under a 900-ball BGA.
 
 **Cost:**
-- **Quoted FPGA:** **$572.35** (1–1k) / **$372.03** (>1k).
-- **Digital BOM (DDR4, eMMC, QSPI, PMIC, GbE, LMK04828, no SFP+ if ADCs are local):** ~$430 qty 1
-  / ~$350 volume (from Dec 2 BOM minus the $212–270 SFP+ cages/optics).
+- **Quoted FPGA (2026-12-02, -1 industrial grade):** **$572.35** (1–1k) / **$372.03** (>1k).
+- **Digital BOM (DDR4, eMMC, QSPI, PMIC, GbE, LMK04828):** ~$432 qty 1 / ~$346 volume at
+  Digi-Key (itemized below; lower with direct distributor pricing).
 - **External converters/transceiver (est.):** ~$150–$350 depending on discrete quad ADC/DAC vs
   4R1T transceiver/MxFE. (Ku-band mixer/LO/LNA/PA/BPF cost is shared with ZU43DR.)
 
@@ -380,40 +384,52 @@ The three shortlisted parts are not the only good points in AMD's portfolio:
      `ZU43DR`. Oversampling 32× from 4 GSPS to 125 MS/s recovers ~+15 dB (+2.5 ENOB) against
      quantization noise, though single-sample SFDR/headroom and silicon longevity trail Gen 3
      14-bit `ZU43DR`.
-6. **Why `ZU6EG` and `ZU42DR` / `ZU65DR` stay ruled out:**
-   - Even without `scene_gen`, `ZU6EG` sits at **71% LUT** (77% near-term) for only $99 / $65
-     savings over `ZU9EG`.
+6. **Why `ZU6EG` and `ZU42DR` / `ZU65DR` are ruled out:**
+   - `ZU6EG` sits at **71% LUT** (77% near-term) for only $99 / $65 savings over `ZU9EG`.
    - `ZU42DR` (and DFE `ZU65DR`) sit at **68% LUT / 66% DSP** (74% / 71% near-term), drop HDIO to
      24 pins (overflowing `daisy_master`), and have non-migrating ADC pins (DS889 Table 3 note 1).
      Paying RFSoC prices to still be tight on LUTs/DSPs is the worst of both worlds.
 
-## Carried-forward design rules (still valid from Dec 2)
+## Converter width, pipeline, CPU, and digital BOM
 
-These measured results from the 2026-12-02 study carry straight into the new board regardless of
-which FPGA wins:
+These system-level sizing results apply regardless of which FPGA is chosen:
 
 - **14-bit ADC width and 14/16-bit DAC:** Four 14-bit quadrants sum cleanly into our 16-bit
-  combiner datapath with `SHIFT = 0`, giving ~63 dB single-sample headroom over noise (0.1 m²
-  drone clips only inside 33 m, nearer than the ~40 m minimum eclipsed range). Every candidate
-  above (`ZU9EG` + discrete 14-bit ADC, `ZU43DR`, `VR1652`) provides 14-bit ADCs and DACs.
-- **Widen the post-MF pipeline from 16 to 20 bits:** Measured with `radar_ref.h`, real 14-bit ADC
-  noise (~−75 dBFS vs scenes' −37.9 dBFS) causes today's shifts (`17 / 5`) to lose **6.9 dB** of
-  sensitivity, while lowering shifts on 16-bit words saturates a 0.1 m² drone inside 360–730 m.
-  Widening to 20 bits cuts sensitivity loss to ~0.2 dB and holds saturation inside ~90 m for
-  **~2–4k LUTs and 6–10 DSPs** (<1.5% of ZU9EG), with zero extra DDR traffic for 3 lanes (3 × 40
-  = 120 bits in one 128-bit beat). Note: 20-bit lanes and a 4th lane (ΔDiag) together are 160 bits
-  and would double corner-turn DDR beats unless packed across beats.
-- **CPU sizing (A53 vs A72):** Two Cortex-A53 cores run the radar (plots ~6 ms on core 0; tracker,
-  Ethernet, STAP centring plan ~6 ms on core 1 within the 9.6 ms look). Four A53 cores (`ZU9EG`
-  and `ZU43DR`) give the background self-check its own core and leave headroom for seeker guidance
-  and micro-Doppler. Dual Cortex-A72 (`VR1652`) matches VCK190's measured ~2× per-core speed
-  (4.3 ms total per look on one core).
-- **Digital board baseline (excluding FPGA, RF front end, and PCB/assembly):** From the Dec 2
-  Digi-Key snapshot (2026-11-10, dropping the 4× SFP+ cages/optics when digitization sits on this
-  board): 2× 8 Gb ×16 DDR4 ($229–285), 8 GB eMMC ($58–69), 512 Mb QSPI ($18–21), PMIC ($11–16),
-  GbE PHY ($2–3), LMK04828 clock cleaner ($28–38) = **~$346–$432** at Digi-Key (expect lower with
-  direct/distributor pricing; VR1652 replaces DDR4 with DDR5/LPDDR5X and adds a higher-current
-  power tree).
+  combiner datapath with `SHIFT = 0`, giving ~63 dB single-sample headroom over noise (assuming
+  noise at 4 LSB rms on I and Q; a 0.1 m² drone clips only inside 33 m, nearer than the ~40 m
+  minimum eclipsed range). On transmit, `pulse_gen`'s 1,024-entry NCO table limits phase spurs to
+  about −60 dBc, so a 14-bit DAC is sufficient (16-bit avoids repacking). Every shortlisted
+  architecture provides 14-bit ADCs and DACs.
+- **Widen the post-MF pipeline from 16 to 20 bits:** Measured against the golden model
+  (`radar_ref.h`, 24 runs per setting, 2026-12-03), real 14-bit ADC noise (~−75 dBFS vs the
+  simulator's −37.9 dBFS) causes today's shifts (`17 / 5`) to lose **6.9 dB** of sensitivity,
+  while lowering shifts on 16-bit words saturates a 0.1 m² drone inside 360–730 m (corrupting
+  monopulse angle and STAP). Widening to 20 bits cuts sensitivity loss to ~0.2 dB and holds
+  saturation inside ~90 m for **~2–4k LUTs and 6–10 DSPs** (<1.5% of ZU9EG), with zero extra DDR
+  traffic for 3 lanes (3 × 40 = 120 bits in one 128-bit beat). Note: 20-bit lanes and a 4th lane
+  (ΔDiag) together are 160 bits and would double corner-turn DDR beats unless packed across beats.
+- **CPU sizing (A53 vs A72):** Two Cortex-A53 cores run the radar within its 9.6 ms look (plots
+  ~6 ms on core 0; tracker, Ethernet, and STAP's centring plan ~6 ms on core 1, scaled from
+  VCK190 A72 measurements). Four A53 cores (`ZU9EG` and `ZU43DR`) give the background software
+  self-check its own core and leave headroom for seeker guidance and micro-Doppler. Dual
+  Cortex-A72 (`VR1652`) matches VCK190's measured ~2× per-core speed (~4.3 ms per look on one
+  core).
+- **Digital board baseline (excluding FPGA, RF front end, PCB, and assembly):** Reference Digi-Key
+  pricing (opened 2026-11-10; expect lower direct/distributor pricing) for local digitization:
+
+| Part | Example | Qty | Digi-Key qty 1 | Digi-Key volume break |
+| --- | --- | ---: | ---: | ---: |
+| DDR4, 8 Gb ×16 (2 GB, 32-bit) | Alliance MT40A512M16TD | 2 | $284.78 | $228.60 |
+| eMMC, 8 GB | Macronix MX52LM08A11XVW | 1 | $69.38 | $57.99 |
+| QSPI boot flash, 512 Mb | Winbond W25Q512NWEIQ | 1 | $21.18 | $18.10 |
+| Power (PMIC) | TI TPS6508640 | 1 | $15.63 | $10.67 |
+| Gigabit Ethernet PHY | Microchip KSZ9031RNX | 1 | $2.80 | $2.25 |
+| Clock cleaner (10 MHz ref in) | TI LMK04828 | 1 | $38.49 | $28.24 |
+| **Total digital baseline** | | | **$432** | **$346** |
+
+*(For `VR1652`, DDR4 is replaced by DDR5/LPDDR5X and the PMIC scales up to a multi-phase power
+tree. If digitization stayed on the panel over 4× 10G SFP+ links instead, add ~$212–$270 for
+cages and optics.)*
 
 ## Side-by-side decision matrix
 
@@ -448,11 +464,11 @@ put real numbers beside the 2026-12-02 `ZU9EG` quote:
 - `XCZU25DR-1FFVE1156I` (Gen 1 price sanity check)
 - `XCVR1652` and `XCVR1602` in `VSVG1596` (plus availability of eval hardware and AC datasheet)
 
-### 2. Verify linked timing on ZU9EG without `scene_gen`
+### 2. Verify linked timing on ZU9EG
 
-Our ZU6EG figures are out-of-context per kernel. Run a linked (or top-level with interconnect)
-Vivado build on `xczu9eg-ffvc900-1-i` at 250 MHz without `scene_gen` (including the Dec 2
-short-pulse ROM and Dec 3 STAP updates) to confirm:
+Our ZU+ kernel figures are out-of-context per block. Run a linked (or top-level with
+interconnect) Vivado build of the operating image on `xczu9eg-ffvc900-1-i` at 250 MHz (including
+the short-pulse ROM and current STAP RTL) to confirm:
 - linked WNS with STAP's 35k LUTRAM next to 3–4 matched-filter lanes;
 - whether STAP closes at 280 MHz in a linked ZU9EG build, or whether we budget the ~90-DSP 2nd
   filter path (or `-2` speed grade).
@@ -486,8 +502,8 @@ Decide with the RF/panel team:
 ## What is proven, and what isn't
 
 **Measured / verified:**
-- Every ZU+ kernel resource count (2026-11-30 OOC on ZU6EG at 250 MHz, plus Dec 2 `mf` +8 BRAM
-  short-pulse ROM on VCK190) and `daisy_master` (2026-11-10 routed ZU1CG).
+- Every ZU+ kernel resource count (2026-11-30 OOC on ZU6EG at 250 MHz, plus 2026-12-02 `mf` +8
+  BRAM short-pulse ROM, commit `c04f8cf`) and `daisy_master` (2026-11-10 routed ZU1CG).
 - `ZU6EG`/`ZU9EG`/`ZU15EG` capacities and `FFVC900` pin compatibility (Vivado 2026.1.1).
 - `ZU43DR`/`ZU47DR`/`ZU42DR`/`ZU25DR` capacities, converter specs, and `FFVE1156` compatibility
   (`DS889 v1.14`).
