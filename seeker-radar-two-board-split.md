@@ -1,9 +1,10 @@
 # Seeker radar: splitting the product from the simulated world and aircraft
 
-Proposal, 2026-12-14. Splits today's single-VCK190 radar demo into two chips — the **seeker radar
-product** and a **world + customer-aircraft simulator** — specifying the simulator board, the
-physical ADC/DAC sample link, the 1–2 register product/sim switch, the Aircraft ↔ Seeker protocol,
-and the two-port display collector.
+Proposal, 2026-12-14 (revised 2026-12-14: shared GbE switch `:5010` for the bench Aircraft ↔ Seeker
+link; `ZCU208` as target Product dev board alongside `VCK190`). Splits today's single-VCK190 radar
+demo into two chips — the **seeker radar product** and a **world + customer-aircraft simulator** —
+specifying the simulator board, the physical ADC/DAC sample link, the 1–2 register product/sim
+switch, the Aircraft ↔ Seeker protocol, and the two-port display collector.
 
 ## In one minute
 
@@ -18,29 +19,35 @@ and the two-port display collector.
 - **Recommended simulator board: AMD `ZCU102` (`XCZU9EG-2FFVB1156E`, ~$3.2k).** `scene_gen` needs
   148 BRAM36 (which rules out Kria KR260/KV260, ZUBoard 1CG, and Arty Z7) and ≥16 Gb/s of high-speed
   transceivers (which rules out ZCU104). ZCU102 has **912 BRAM36 (18% used)**, **4× SFP+ cages**
-  that plug straight into our VCK190's QSFP28 cage with a single **$60 passive QSFP+ to 4× SFP+
-  DAC breakout cable**, and uses the **exact same `ZU9EG` silicon** selected as our baseline product
-  FPGA (`radar-processor-part-selection.md`).
-- **Physical sample link: 4-lane Aurora 64B/66B @ 10.3125 Gb/s/lane (40.0 Gb/s net).** Our four
+  that wire straight to **`ZCU208`'s 4× SFP28 cages** (with plain SFP+ DAC cables) or to
+  **`VCK190`'s QSFP28 cage** (with a $60 QSFP+ to 4× SFP+ breakout cable), and shares the UltraScale+
+  PS/BSP (`A53`, `GEM3`, lwIP) with `ZCU208` and our baseline custom `ZU9EG` product FPGA
+  (`radar-processor-part-selection.md`).
+- **Product dev board: `ZCU208` (`XCZU48DR`) or `VCK190`.** Putting Product on `ZCU208` makes both
+  boards Zynq UltraScale+ (same A53 PS, same `aurora_64b66b` IP, no Versal-to-ZU+ GT split) and
+  makes `SIM_MODE = 0` (LIVE) immediately real on day one via ZCU208's on-chip RF-ADCs/RF-DACs
+  (`RFDC` 125 MS/s `cint16` AXI-Streams) plus a dedicated PL DDR4 bank for `corner_turn`.
+- **Physical sample link: 4-lane (or 2-lane) Aurora 64B/66B @ 10.3125 Gb/s/lane.** Our four
   125 MS/s `cint16` receive quadrants need **16.0 Gb/s peak (14.16 Gb/s avg)** and transmit needs
-  **4.0 Gb/s peak (0.39 Gb/s avg)**. Four lanes at 10.3125 Gb/s give **40.0 Gb/s** — literally 1:1
-  with our PL's 128-bit × 312.5 MHz stream — carrying TX pulses + in-band dwell/beam metadata one
-  way and the four synthesized quadrants back, with ~1 µs round-trip wire latency.
+  **4.0 Gb/s peak (0.39 Gb/s avg)**. Four lanes give **40.0 Gb/s** — 1:1 with 128-bit × 312.5 MHz
+  — while 2 lanes on a single GT quad give **20.0 Gb/s** (fits with a 1-pulse rate-matching FIFO).
+  TX pulses + in-band dwell/beam metadata go one way, four synthesized quadrants come back (~1 µs
+  round-trip wire latency).
 - **One register write switches Product between real RF and simulator** (two if loading real panel
   calibration weights). A small `fe_mux` PL block sits between `pulse_gen`/`combiner` and the
-  front end: `FE_MUX.CTRL.SIM_MODE = 0` routes to the real ADC/DAC (JESD204B or RFDC) and real
-  `daisy_master` panel; `SIM_MODE = 1` routes to the Aurora Sim Link. Same bitstream, same firmware.
-- **Clean Customer Aircraft ↔ Seeker protocol.** Four versioned, CRC-32C-protected binary messages
-  over dedicated Ethernet (or RS-422/CAN-FD): Aircraft → Seeker sends `AC_NAV_STATE` (INS velocity,
-  attitude, rates, accel, AGL altitude @ 100–200 Hz) and `AC_SEEKER_CMD` (mode, search volume,
-  RF-inhibit interlock, cue/lock); Seeker → Aircraft returns `SK_STATUS` and `SK_TRACK_REPORT`
-  (locked + confirmed tracks with inertial LOS rates and timestamps @ 104.4 Hz). No raw I/Q, clutter
-  tables, or PL registers cross the customer boundary.
-- **Display stays intact via a small GbE switch and a two-port collector.** Product sends radar
-  telemetry (`LOOK`, `DETS`, `PLOTS`, `TRACKS`, `RTI`, `RDMAP`, `BEAM`, `SETTINGS`, `STATS`) to UDP
-  `:5005`; Sim sends world truth and scoring (`SCENE`, `TRUTH`, world pose, `rp_seeker`) to UDP
-  `:5006`. `host/radar_display.py` joins both halves by `look` number into the existing `Frame`
-  object (**zero changes to `host/web/`**) and splits viewer commands to the right board.
+  front end: `FE_MUX.CTRL.SIM_MODE = 0` routes to the real ADC/DAC (`RFDC` on ZCU208/ZU43DR, or
+  JESD204B on ZU9EG) and real `daisy_master` panel; `SIM_MODE = 1` routes to the Aurora Sim Link.
+  Same bitstream, same firmware.
+- **Clean Customer Aircraft ↔ Seeker protocol, shared GbE switch on the bench.** Four versioned,
+  CRC-32C-protected binary messages (`AC_NAV_STATE`, `AC_SEEKER_CMD`, `SK_STATUS`,
+  `SK_TRACK_REPORT`). On the lab bench, both boards' single RJ45 (`GEM3` on ZCU208/ZCU102; `GEM0` on
+  VCK190) plug into one 8-port 1 GbE switch alongside the host PC: display telemetry uses UDP
+  `:5005` (Product) and `:5006` (Sim), while Aircraft ↔ Seeker runs board-to-board on UDP `:5010`
+  through the same switch (<6% of 1 GbE total). On flight hardware, Aircraft ↔ Seeker moves onto its
+  own dedicated Ethernet (or RS-422/CAN-FD) port.
+- **Display stays intact via a two-port collector.** `host/radar_display.py` listens on `:5005` and
+  `:5006`, joins both halves by `look` number into the existing `Frame` object (**zero changes to
+  `host/web/` or `host/sweep.py`**), and routes radar vs. scene commands to the right board.
 
 ## Today
 
@@ -79,8 +86,8 @@ Why a dedicated third board for the simulated aircraft is overkill:
 | --- | --- | --- |
 | **Aircraft compute load** | `dock_guide()` + 6-DoF kinematics is ~20 µs per 9.58 ms look (<0.2% of one A53/A72 core). Fits effortlessly beside `sim/world/` (or on its own A53 core). | An entire third board running at 0.2% CPU and 0% PL. |
 | **Ownship state sync to `scene_gen`** | `sim/world/` reads exact `ownship(t)` for every 2.7 ms CPI with zero network jitter, so ground clutter (`cl_emu_plan`) and target geometry stay deterministic and repeatable. | Requires a *second* real-time link (Aircraft → World) with timestamp alignment and jitter handling, just to feed ownship pose back into `scene_gen`. |
-| **Lab bench complexity** | 2 JTAG cables, 2 UARTs, 2 power outlets, 1 sample cable, 1 control cable, 1 GbE switch. Fits cleanly as one bench kind in `benches.toml` (`ci-infra-team-of-50.md`). | +50% cables, power, boot orchestration, JTAG/UART bring-up, and failure modes. |
-| **Fidelity of Customer ↔ Seeker test** | **Identical to 3 boards:** `sim/aircraft/` talks to Product over the *real* wire protocol (`AC_NAV_STATE`, `AC_SEEKER_CMD`, `SK_STATUS`, `SK_TRACK_REPORT`) on the physical control port. Product cannot tell whether Aircraft lives on Chip B or on a real flight computer. | Same wire protocol. |
+| **Lab bench complexity** | 2 JTAG cables, 2 UARTs, 2 power outlets, sample DAC cable(s), 1 GbE switch (3 Cat6 cables). Fits cleanly as one bench kind in `benches.toml` (`ci-infra-team-of-50.md`). | +50% cables, power, boot orchestration, JTAG/UART bring-up, and failure modes. |
+| **Fidelity of Customer ↔ Seeker test** | **Identical to 3 boards:** `sim/aircraft/` talks to Product over the *real* wire protocol (`AC_NAV_STATE`, `AC_SEEKER_CMD`, `SK_STATUS`, `SK_TRACK_REPORT`) on UDP `:5010` (and on a dedicated port on flight hardware). Product cannot tell whether Aircraft lives on Chip B or on a real flight computer. | Same wire protocol. |
 
 **How this still supports a real 3-box setup later for free:** inside Chip B's firmware,
 `sim/aircraft/` and `sim/world/` communicate only through a tiny C struct/queue (`sim_ownship_t`).
@@ -95,48 +102,52 @@ box), we set `sim_mode = EXTERNAL_AIRCRAFT` on Chip B:
 
 ```
  +--------------------------- BOARD A: PRODUCT (Seeker Radar) ----------------------------+
- |  VCK190 today; custom ZU9EG (or RFSoC ZU43DR) tomorrow                                 |
+ |  ZCU208 (XCZU48DR) or VCK190 on bench; custom ZU9EG / RFSoC ZU43DR in flight           |
  |                                                                                        |
- |  PL:  pulse_gen -----> [ fe_mux ] --(SIM_MODE=0: LIVE)--> DAC / JESD204B / RF-DAC      |
- |           |               |   ^   --(SIM_MODE=0: LIVE)<-- ADC / JESD204B / RF-ADC      |
+ |  PL:  pulse_gen -----> [ fe_mux ] --(SIM_MODE=0: LIVE)--> RFDC RF-DAC (ZCU208) / DAC   |
+ |           |               |   ^   --(SIM_MODE=0: LIVE)<-- RFDC RF-ADC (ZCU208) / ADC   |
  |      (beam az,el)         |   |                                                        |
  |           v         (SIM_MODE=1: SIM, 1 reg write)                                     |
  |     daisy_master          |   +-----> combiner -> mf -> corner_turn -> doppler         |
- |     (real panel)          |                                      -> stap -> cfar -> DDR|
- |                           v   ^                                                        |
- |                    [ Aurora 64B/66B 4-lane, 10.3125 Gb/s/lane ]                        |
+ |     (real panel)          |                           (PL DDR4 on ZCU208) -> stap      |
+ |                           v   ^                                        -> cfar -> DDR  |
+ |                    [ Aurora 64B/66B (2 or 4 lanes @ 10.3125 Gb/s) ]                    |
  |                           |   ^                                                        |
- |  PS (A72/A53):  plots, monopulse, unfold, tracker, STT/reacq, beam sched,              |
+ |  PS (A53/A72):  plots, monopulse, unfold, tracker, STT/reacq, beam sched,              |
  |                 cl_centre_plan (from AC_NAV_STATE), track de-rotation, telemetry       |
- |                 GEM0 (10.0.0.2)                      Control port (GEM1 / RS-422 / UDP)|
- +-------------------|--------------------------------------------|-----------------------+
-                     |                                            |
-        [1 GbE Switch]              QSFP+ <-> 4x SFP+             | Customer <-> Seeker
-         |         |                passive DAC cable             | protocol (binary + CRC)
-         |         |                (40 Gb/s bidirectional:       |  AC_NAV_STATE  (100-200 Hz)
-         |         |                 TX pulse + dwell hdr ->      |  AC_SEEKER_CMD (cmd + 10 Hz)
-         |         |                 <- 4x quadrant RX samples)   |  SK_STATUS     (104.4 Hz)
-         |         |                      |   ^                   |  SK_TRACK_REPORT (104.4 Hz)
-         |         |                      v   |                   |
- +-------|---------|----------------------|---|-------------------|-----------------------+
- |       |   PS (ZCU102 quad A53)         v   |                                           |
- |       |   GEM0 (10.0.0.3)      [ Aurora 64B/66B 4-lane ]                               |
- |       |                                |   ^                                           |
- |       |   +-----------------------+    |   |    +------------------------------------+ |
- |       |   | sim/aircraft/         |    |   |    | sim/world/                         | |
- |       |   | (Customer payload)    |----+---|--->| (Environment & radar reflection)   | |
- |       |   | - 3/6-DoF airframe    | ownship|    | - multi-leg target truth           | |
- |       |   | - PN+pursuit guidance | pose   |    | - beam pattern & monopulse phases  | |
- |       |   | - rail launch, G-lim  |        |    | - clutter model (cl_emu_plan)      | |
- |       |   | - INS nav generator   |        |    | - sg_write_slot() -> PL scene_gen  | |
- |       |   | - aircraft_link ICD   |        |    | - dock_score() -> TRUTH + SEEKER   | |
- |       |   +-----------------------+        |    +-----------------|------------------+ |
- |       |                                    v                      v AXI-Lite           |
- |       |   PL:                   [ TX hdr parser ] ---> [ scene_gen ] ---> RX packer    |
- |       |                                                                                |
- |       +-------------- BOARD B: WORLD + CUSTOMER AIRCRAFT SIM (ZCU102) -----------------+
- |
- v  (10.0.0.1)
+ |                 RJ45 GbE: GEM3 on ZCU208 / GEM0 on VCK190 (10.0.0.2)                   |
+ +-------------------|-------|------------------------------------------------------------+
+                     |       |   2x or 4x SFP+ DAC cables (ZCU208 <-> ZCU102)
+         +-----------+       |   or 1x QSFP+ <-> 4x SFP+ DAC (VCK190 <-> ZCU102)
+         |                   |   (20-40 Gb/s bidirectional:
+         v                   |    TX pulse + dwell hdr -> / <- 4x quadrant RX samples)
+ +--- [ 1 GbE Switch ] ---+  |   ^
+ |  (bench shared switch; |  |   |   UDP flows on the switch (total < 6% of 1 GbE):
+ |   flight HW splits     |  |   |     10.0.0.2 -> 10.0.0.1:5005  Product telemetry
+ |   :5010 onto a         |  |   |     10.0.0.3 -> 10.0.0.1:5006  Sim truth & scoring
+ |   dedicated port)      |  |   |     10.0.0.2:5010 <-> 10.0.0.3:5010  Aircraft <-> Seeker
+ |       |        |       |  |   |       (AC_NAV_STATE, AC_SEEKER_CMD, SK_STATUS, SK_TRACK_REPORT)
+ +-------|--------|-------+  |   |
+         |        |          v   |
+         |  +-----|----------|---|--------------------------------------------------------+
+         |  |     v   PS (ZCU102 quad A53, GEM3 RJ45 = 10.0.0.3)                          |
+         |  |                    [ Aurora 64B/66B (2 or 4 lanes) ]                        |
+         |  |                                |   ^                                        |
+         |  |   +-----------------------+    |   |    +---------------------------------+ |
+         |  |   | sim/aircraft/         |    |   |    | sim/world/                      | |
+         |  |   | (Customer payload)    |----+---|--->| (Environment & reflection gen)  | |
+         |  |   | - 3/6-DoF airframe    | ownship|    | - multi-leg target truth        | |
+         |  |   | - PN+pursuit guidance | pose   |    | - beam pattern & monopulse      | |
+         |  |   | - rail launch, G-lim  |        |    | - clutter model (cl_emu_plan)   | |
+         |  |   | - INS nav generator   |        |    | - sg_write_slot() -> scene_gen  | |
+         |  |   | - aircraft_link :5010 |        |    | - dock_score() -> TRUTH + SCORE | |
+         |  |   +-----------------------+        |    +----------------|----------------+ |
+         |  |                                    v                     v AXI-Lite         |
+         |  |   PL:                   [ TX hdr parser ] --> [ scene_gen ] --> RX packer   |
+         |  |                                                                             |
+         |  +------------ BOARD B: WORLD + CUSTOMER AIRCRAFT SIM (ZCU102) ----------------+
+         |
+         v  (10.0.0.1)
  +-------------------------------- HOST PC COLLECTOR -------------------------------------+
  |  host/radar_display.py                                                                 |
  |    UDP :5005 <-- Product (10.0.0.2): LOOK, DETS, PLOTS, TRACKS, RTI, RDMAP, BEAM, ...  |
@@ -186,25 +197,32 @@ confirm current quotes before purchase.
 - **`ZCU104` (`xczu7ev`):** enough BRAM (312), but **no SFP+ cages** and only a single FMC **LPC**
   connector (1 GTH lane) — cannot carry the 16 Gb/s RX stream without a custom card.
 
-### Why `ZCU102` is the clear default
+### Why `ZCU102` is the clear default (and why it pairs especially well with `ZCU208`)
 
-1. **Zero custom cables to VCK190:** a single off-the-shelf passive **QSFP+ to 4× SFP+ DAC breakout
-   cable** (1 m, ~$60, e.g. 40GBASE-CR4 breakout) connects VCK190 Bank 105 `qsfp1_connector`
-   directly to ZCU102's 4× SFP+ cages.
-2. **Dual-purpose lab asset:** `radar-processor-part-selection.md` selects **`ZU9EG`** as our
-   baseline product FPGA. A ZCU102 on the bench lets us validate linked ZU9EG timing, A53 software
-   performance, and ZU+ BSP/lwIP drivers *before* our custom ZU9EG PCB returns — and later lets a
-   pair of ZCU102s (or ZCU102 + custom ZU9EG board) run full two-board HIL for CI benches
-   (`ci-infra-team-of-50.md`) at ~$3.2k per sim slot instead of ~$14k.
+1. **Zero custom cables to either `ZCU208` or `VCK190`:**
+   - **With `ZCU208` as Product:** `ZCU208` has **4× SFP28 cages** (`sfp0..sfp3` in Vivado's
+     `zcu208/3.0/part0_pins.xml`), and `ZCU102` has **4× SFP+ cages**. They wire together with
+     plain off-the-shelf passive **SFP+ DAC cables** (~$15 each; 4 cables for 40 Gb/s, or 2 cables
+     on `sfp2`+`sfp3` for a single-quad 20 Gb/s link).
+   - **With `VCK190` as Product:** one passive **QSFP+ to 4× SFP+ DAC breakout cable** (1 m, ~$60,
+     40GBASE-CR4 breakout) connects VCK190 Bank 105 `qsfp1_connector` directly to ZCU102's 4× SFP+
+     cages.
+2. **Same Zynq UltraScale+ family as `ZCU208` and custom `ZU9EG`:**
+   - Pairing **`ZCU208` (Product, `XCZU48DR`)** with **`ZCU102` (Sim, `XCZU9EG`)** keeps **both**
+     boards on Zynq UltraScale+: identical quad Cortex-A53 PS, identical `GEM3` RJ45 Ethernet and
+     lwIP BSP, and UltraScale+ `aurora_64b66b` IP on both ends (GTY ↔ GTH) — eliminating the
+     Versal-to-ZU+ cross-family GT bring-up risk.
+   - `ZCU208` also carries the exact 425k-LUT / 4,272-DSP fabric and `RFDC` converters of our
+     shortlisted **`ZU43DR`** (`ZU47DR`), plus a dedicated **PL DDR4 bank (`ddr4_sdram_c1`)** for
+     `corner_turn`'s 9 MB cube separate from PS DDR4. Meanwhile `ZCU102` carries our baseline
+     **`ZU9EG`** silicon so we can also validate linked `ZU9EG` timing and A53 performance before
+     any custom PCB spins.
 3. **Clean upgrade path to analog IF:** ZCU102's two **FMC HPC** sites (16 GTH lanes + 68 LVDS
    pairs) accept an off-the-shelf FMC DAC/ADC card (e.g., ADI `AD9081-FMCA-EBZ`) if we later want
-   analog IF loopback without replacing the sim board.
-4. **One watch-out to plan around:** ZCU102 has **one** PS RJ45 Ethernet jack (`GEM3`), whereas
-   VCK190 has two (`GEM0` + `GEM1`). For the Customer Aircraft ↔ Seeker link on ZCU102 we have three
-   clean options (see protocol section below): (a) a separate UDP port on the same 1 GbE switch for
-   bench bring-up (simplest, zero extra hardware), (b) a $30 PMOD RS-422/UART or CAN transceiver
-   matching the flight-vehicle bus, or (c) an FMC/PMOD 2nd Ethernet PHY if the customer wants
-   dedicated Ethernet.
+   coax analog IF loopback into ZCU208's real RF-ADCs without replacing the sim board.
+4. **Shared GbE switch matches both boards' single RJ45:** both `ZCU208` (`GEM3`, MIO 64..75) and
+   `ZCU102` (`GEM3`) have one PS RJ45 jack, so running display telemetry (`:5005`, `:5006`) and
+   Aircraft ↔ Seeker (`:5010`) through one 8-port 1 GbE switch needs zero extra Ethernet hardware.
 
 ## Physical sample connection and the 1–2 register switch
 
@@ -218,18 +236,28 @@ confirm current quotes before purchase.
 
 ### Phase 1 (default): Digital sample link over GTY/GTH (Aurora 64B/66B)
 
-Connect the Product board and Sim board over **4× 10.3125 Gb/s serial lanes** using AMD's
-royalty-free **Aurora 64B/66B** IP (156.25 MHz MGT reference clock, native on both VCK190 and
-ZCU102):
+Connect the Product board and Sim board over **4× 10.3125 Gb/s serial lanes** (or **2× 10.3125
+Gb/s** for a single-quad option) using AMD's royalty-free **Aurora 64B/66B** IP (156.25 MHz MGT
+reference clock, native on `ZCU208`, `ZCU102`, and `VCK190`):
 
-- **Exact 1:1 rate match:** `4 × 10.3125 Gb/s × (64/66) = 40.00 Gb/s` raw payload (~39.2 Gb/s net
-  after clock compensation). That is **128 bits × 312.5 MHz** — the exact native width and clock of
-  our VCK190 PL streams! Average RX load is **36%** of link capacity (41% at 125 MS/s real-time
-  peak); average TX load is **1.0%**.
-- **On VCK190 ↔ ZCU102:** 1× passive **QSFP+ to 4× SFP+ DAC breakout cable** (~$60, 1 m).
-- **On Custom ZU9EG Product Board ↔ ZCU102:** route 4 spare GTH lanes on the custom ZU9EG (it has 16
-  GTH; discrete JESD204B converters use 4–8 lanes, leaving 8–12 free) to a board-edge **QSFP+ cage**
-  or compact **Samtec FireFly / 4-lane test header** dedicated to factory/HIL simulation!
+- **Exact 1:1 rate match (4 lanes):** `4 × 10.3125 Gb/s × (64/66) = 40.00 Gb/s` raw payload
+  (~39.2 Gb/s net after clock compensation). That is **128 bits × 312.5 MHz** — the exact native
+  width and clock of our PL streams! Average RX load is **36%** of link capacity (41% at 125 MS/s
+  real-time peak); average TX load is **1.0%**.
+- **Simpler single-quad option (2 lanes on `ZCU208` `sfp2`+`sfp3`):** `2 × 10.3125 Gb/s × (64/66)
+  = 20.00 Gb/s` (~19.6 Gb/s net), which still clears our 16.0 Gb/s real-time RX peak and 14.16 Gb/s
+  worst-case average with ~20–28% headroom behind a 1-pulse rate-matching FIFO — and avoids spanning
+  two GT quads on ZCU208 (`sfp0`/`sfp1` sit on a separate quad from `sfp2`/`sfp3` in
+  `zcu208/3.0/part0_pins.xml`).
+- **Cabling by Product board:**
+  - **`ZCU208` ↔ `ZCU102`:** 4× (or 2×) standard passive **SFP+ DAC cables** (~$15 each, 1 m).
+    Bonus: on `ZCU208`, `FE_MUX.CTRL.SIM_MODE = 0` (LIVE) immediately wires `pulse_gen` and
+    `combiner` to ZCU208's real on-chip **`RFDC` 125 MS/s `cint16` AXI-Streams** (4× RF-ADC + 1×
+    RF-DAC with hard DDC/DUC and Multi-Tile Sync) — real RF hardware on day one, not a placeholder.
+  - **`VCK190` ↔ `ZCU102`:** 1× passive **QSFP+ to 4× SFP+ DAC breakout cable** (~$60, 1 m).
+  - **Custom `ZU9EG` / `ZU43DR` Product Board ↔ `ZCU102`:** route 4 (or 2) spare GTH/GTY lanes to a
+    board-edge **QSFP+ cage**, **SFP+**, or compact **Samtec FireFly** test header dedicated to
+    factory/HIL simulation!
 - **Why Aurora 64B/66B instead of raw JESD204B or 40G Ethernet between boards:**
   - *Versus JESD204B:* JESD204B requires shared external SYSREF distribution, subclass-1 lane delay
     calibration, and separate TX/RX framing IP, and cannot carry arbitrary in-band dwell/beam
@@ -364,12 +392,16 @@ Key organization rules:
 
 ### Transport & framing
 
-- **Primary physical transport:** Dedicated **100/1000BASE-T Ethernet (UDP)** point-to-point between
-  Product and Customer Flight Computer (on VCK190: `GEM1`; on custom ZU9EG: dedicated PS GEM or
-  PL-MAC; on ZCU102 bench bring-up: separate UDP port `:5010` over the GbE switch, or an FMC/PMOD
-  2nd Ethernet/RS-422 port).
-- **Optional flight-vehicle serial transport:** **RS-422 UART (≥921.6 kbps, 2 Mbps preferred)** or
-  **CAN-FD** carrying the exact same binary payload inside a COBS/SLIP frame — bandwidth is tiny:
+- **Bench transport (Phase 1 — shared 1 GbE switch):** UDP over the same 8-port 1 GbE switch used
+  for display telemetry, on a **dedicated UDP port (`:5010`)** directly between Product
+  (`10.0.0.2:5010`) and Sim (`10.0.0.3:5010`). Both `ZCU208` and `ZCU102` have one PS RJ45 (`GEM3`),
+  so this requires zero extra Ethernet hardware while still testing the exact wire protocol (~1 Mb/s
+  alongside ~58 Mb/s display traffic = <6% of 1 GbE).
+- **Flight / custom-product transport:** On the fielded product board, move the exact same UDP
+  protocol onto a **dedicated physical 100/1000BASE-T Ethernet port** wired straight to the customer
+  flight computer (isolated from any engineering/display port), **or** carry the identical binary
+  payload inside COBS/SLIP frames over **RS-422 UART (≥921.6 kbps, 2 Mbps preferred)** / **CAN-FD**
+  if the customer airframe uses serial. Bandwidth is tiny:
   - Aircraft → Seeker: `~80 B × 200 Hz` + `~64 B × 10 Hz` ≈ **17 KB/s (~140 kbps)**.
   - Seeker → Aircraft: `(~56 B + ~1,040 B) × 104.4 Hz` ≈ **114 KB/s (~0.91 Mbps)** (or **~120 kbps**
     when sending only the locked track + top 2 confirmed tracks).
@@ -476,11 +508,11 @@ Add one small **5- or 8-port unmanaged Gigabit Ethernet switch** ($25–$50 on a
 bench VLAN on the managed lab switch from `ci-infra-team-of-50.md`) so the host PC reaches both
 boards over its single lab NIC:
 
-| Node | IP (`10.0.0.0/24`) | MAC | UDP telemetry port | Notes |
+| Node | IP (`10.0.0.0/24`) | MAC | UDP ports | Notes |
 | --- | --- | --- | --- | --- |
-| **Host PC (`radar_display.py`)** | `10.0.0.1` | host NIC | Listens on `:5005` (Product) & `:5006` (Sim) | Sends radar cmds from `:5005`, sim cmds from `:5006` |
-| **Board A — Product (VCK190 / ZU9EG)** | `10.0.0.2` | `00:0a:35:00:01:02` | Sends to `10.0.0.1:5005` | `NET_BOARD_IP` & MAC configurable per build/board (fixes `NOTES.md` one-board limit!) |
-| **Board B — Sim (ZCU102)** | `10.0.0.3` | `00:0a:35:00:01:03` | Sends to `10.0.0.1:5006` | Same lwIP bare-metal UDP pattern as `device/ps/net.c` |
+| **Host PC (`radar_display.py`)** | `10.0.0.1` | host NIC | Listens `:5005` (Product) & `:5006` (Sim) | Sends radar cmds from `:5005`, sim cmds from `:5006` |
+| **Board A — Product (`ZCU208` / `VCK190` / custom)** | `10.0.0.2` | `00:0a:35:00:01:02` | Telemetry → `10.0.0.1:5005`; Aircraft ICD ↔ `10.0.0.3:5010` | `GEM3` on ZCU208, `GEM0` on VCK190; MAC/IP configurable per board (fixes `NOTES.md` one-board limit!) |
+| **Board B — Sim (`ZCU102`)** | `10.0.0.3` | `00:0a:35:00:01:03` | Truth/score → `10.0.0.1:5006`; Aircraft ICD ↔ `10.0.0.2:5010` | `GEM3`, same bare-metal lwIP UDP pattern as `device/ps/net.c` |
 
 Total switch bandwidth: ~45–58 Mb/s (Product) + <1 Mb/s (Sim truth + Aircraft protocol) = **<6% of
 1 GbE**. Keep `XEMACPS_NWCFG_BCASTDI_MASK` (drop broadcasts after ARP) and the 1 Hz unicast ARP
@@ -571,29 +603,32 @@ Each step stands alone and has a short test. Steps 1 and 2 need no second board 
 
 ### 4. Procure ZCU102 + cables + switch and bring up the Aurora sample link
 
-- Order **1× `ZCU102`**, **1× passive QSFP+ to 4× SFP+ DAC breakout cable (1 m)**, and **1× 5/8-port
-  GbE switch** (plus 3× Cat6 patch cables).
+- Order **1× `ZCU102`**, **4× passive SFP+ DAC cables (1 m)** for `ZCU208 ↔ ZCU102` (or **1×
+  passive QSFP+ to 4× SFP+ DAC breakout cable** if starting on `VCK190 ↔ ZCU102`), and **1×
+  8-port GbE switch** (plus 3× Cat6 patch cables).
 - Build two separate Bazel device images:
-  - `//device/product:boot_bin` (VCK190: `pulse_gen` + `fe_mux` + `combiner`..`cfar` + Aurora 4-lane
-    on Bank 105 QSFP28; **no `scene_gen`**).
-  - `//device/sim:boot_bin` (ZCU102: `sim_link` + `scene_gen` + Aurora 4-lane on 4× SFP+).
-- First hardware smoke test: loopback a known chirp & 4-quadrant test pattern over the QSFP↔4×SFP+
-  cable at full 40 Gb/s line rate for 10⁶ pulses with 0 framing errors and 0 dropped words.
-- **Done when:** 10⁶ pulses round-trip bit-exactly between VCK190 and ZCU102 at real-time 24 kHz PRF.
+  - `//device/product:boot_bin` (`ZCU208` — or `VCK190`: `pulse_gen` + `fe_mux` + `RFDC` on ZCU208
+    + `combiner`..`cfar` + Aurora on SFP28/QSFP28; **no `scene_gen`**).
+  - `//device/sim:boot_bin` (`ZCU102`: `sim_link` + `scene_gen` + Aurora on SFP+).
+- First hardware smoke test: loopback a known chirp & 4-quadrant test pattern over the SFP+ DAC
+  cable(s) at line rate for 10⁶ pulses with 0 framing errors and 0 dropped words.
+- **Done when:** 10⁶ pulses round-trip bit-exactly between Product and `ZCU102` at real-time 24 kHz
+  PRF.
 
 ### 5. Full two-board closed-loop seeker HIL + CI bench entry
 
-- Run Product on VCK190 (`10.0.0.2`, `FE_MUX.CTRL = 1`), World+Aircraft Sim on ZCU102 (`10.0.0.3`),
-  both plugged into the GbE switch alongside the host PC (`10.0.0.1`).
+- Run Product on `ZCU208` (or `VCK190`, `10.0.0.2`, `FE_MUX.CTRL = 1`), World+Aircraft Sim on
+  `ZCU102` (`10.0.0.3`), both plugged into the shared GbE switch alongside the host PC (`10.0.0.1`),
+  with Aircraft ↔ Seeker on UDP `:5010`.
 - Verify all 10 seeker scenes (`01_head_on.toml` .. `10_lim_late_miss.toml`), `pd_vs_velocity`
   sweep, and live scene upload/restart from the browser.
 - Measure ZCU102 A53 `cl_emu_plan` + `sg_write_slot` time per look, end-to-end closed-loop latency,
   and confirm `0` late pulses, `0` RX overflows, `0` sync errors over a 30-minute soak.
-- Register the paired bench (`vck190-zcu102-1`, kind `radar-hil-split`) in `infra/lab/benches.toml`
-  (`ci-infra-team-of-50.md`).
+- Register the paired bench (`zcu208-zcu102-1` / `vck190-zcu102-1`, kind `radar-hil-split`) in
+  `infra/lab/benches.toml` (`ci-infra-team-of-50.md`).
 - **Done when:** `01_head_on` and `02_look_down` intercept inside `capture_m` on two physical boards
   with `FE_MUX.CTRL.SIM_MODE = 1`, `pd_vs_velocity` hits Pd ≥ 0.99, and toggling `SIM_MODE = 0`
-  cleanly detaches the simulator without recompiling the bitstream or ELF.
+  cleanly switches Product to its real `RFDC` front end without recompiling the bitstream or ELF.
 
 ## What is proven, and what isn't
 
@@ -601,10 +636,12 @@ Each step stands alone and has a short test. Steps 1 and 2 need no second board 
 - All per-kernel VCK190 PL resource counts (`scene_gen` = 20.6k LUT, 148 BRAM36, 280 DSP58; product
   chain without `scene_gen` = 129.6k LUT, 239 BRAM36, 927 DSP58; `dataflow.md` 2026-11-25).
 - Real-time stream bandwidths from `common/radar_params.toml` (TX 0.39 Gb/s avg / 4.0 Gb/s peak; RX
-  14.16 Gb/s avg / 16.0 Gb/s peak) and 4 × 10.3125 Gb/s Aurora 64B/66B = 40.0 Gb/s net.
-- VCK190 (`3.4`) Bank 105 `qsfp1_connector` 4-lane GTY, dual PS Ethernet (`ENET0` + `ENET1`), and
-  ZCU102 (`3.4`, `xczu9eg-ffvb1156-2-e`) / ZCU106 (`2.6`, `xczu7ev`) / KR260 (`xck26`) parts and
-  capacities from Vivado 2026.1 board files.
+  14.16 Gb/s avg / 16.0 Gb/s peak) and 4 × 10.3125 Gb/s Aurora 64B/66B = 40.0 Gb/s net (2 lanes =
+  20.0 Gb/s net).
+- `ZCU208` (`3.0`, `xczu48dr-fsvg1517-2-e`: 4× SFP28 `sfp0..sfp3`, `GEM3` RJ45, dual DDR4 C0+C1),
+  `VCK190` (`3.4`, Bank 105 `qsfp1_connector`, `ENET0`+`ENET1`), and `ZCU102` (`3.4`,
+  `xczu9eg-ffvb1156-2-e`) / `ZCU106` (`2.6`) / `KR260` (`xck26`) parts and connectors from Vivado
+  2026.1 board files.
 - Existing VCK190 real-time look rate (104.4 looks/s, 3.8 ms A72 work/look, 5–7 ms latency, 45–58
   Mb/s UDP telemetry).
 
@@ -613,48 +650,51 @@ Each step stands alone and has a short test. Steps 1 and 2 need no second board 
    takes 2,048 AXI-Lite writes per airborne CPI for moving clutter (`MC`). On A53 (~0.5× A72
    single-core speed), measure `cl_emu_plan` + `sg_write_slot` time in Step 4; if AXI-Lite PIO takes
    >1 ms/CPI, switch `MC` writes to a small PS CDMA burst or put `sim/aircraft/` on Core 1.
-2. **Aurora 64B/66B cross-family interoperability (Versal GTY ↔ ZU+ GTH)** at 10.3125 Gb/s over a
-   passive copper QSFP+ to 4× SFP+ breakout cable. Both follow standard 64B/66B line coding and
-   156.25 MHz refclk, but exact Versal GT Wizard + Aurora IP settings (`LITTLE_ENDIAN`, `UFC`/`NFC`,
-   channel bonding) must be checked in Step 4's loopback test.
-3. **VCK190 `GEM1` vs shared-switch control link.** VCK190's `preset.xml` enables `PS_ENET1`, while
-   ZCU102 has only one PS RJ45 jack. Confirm whether Phase-1 bench runs `AC_*`/`SK_*` over a second
-   UDP port on the shared GbE switch (simplest) or adds a PMOD/FMC interface on ZCU102.
+2. **Aurora 64B/66B GT quad mapping on `ZCU208` (and cross-family if starting on `VCK190`).** On
+   `ZCU208`, `sfp0`/`sfp1` and `sfp2`/`sfp3` live on two different GTY quads (`part0_pins.xml`);
+   confirm in Vivado whether 4-lane Aurora shares one refclk cleanly across both quads or whether
+   **2-lane Aurora on `sfp2`+`sfp3` (20 Gb/s net, single quad)** is cleaner. (If starting on
+   `VCK190 ↔ ZCU102`, also check Versal GTY ↔ ZU+ GTH Aurora settings in Step 4's loopback test.)
+3. **ZCU208 A53 radar processing budget.** `radar-processor-part-selection.md` estimates two A53
+   cores handle the 9.58 ms look (~6 ms core 0 + ~6 ms core 1, scaled from VCK190 A72); verify
+   actual A53 loop time on ZCU208 when bringing up `//device/product:boot_bin`.
 4. **Online BIT pulse design.** Replacing the old `scene_pulse()` self-check on Chip A with
    `fe_mux` `BIT_INJECT` needs a short design check so the BIT CPI doesn't create a false track in
    the tracker (either mask BIT CPIs from `tk_step`, or run BIT at boot / on `AC_SEEKER_CMD.BIT`).
 
 ## Cost
 
-Rough bench hardware figures before quotes (assumes our existing VCK190 is Board A):
+Rough bench hardware figures before quotes (excluding Product board `ZCU208` / existing `VCK190`):
 
 | Item | Purpose | Qty | Rough cost |
 | --- | --- | ---: | ---: |
 | **AMD `ZCU102` Evaluation Kit** (`XCZU9EG`) | Board B: World + Customer Aircraft simulator (also ZU9EG dev board) | 1 | ~$3,200 |
-| **Passive QSFP+ to 4× SFP+ DAC breakout cable** (1 m, 40GBASE-CR4) | 40 Gb/s TX/RX ADC/DAC sample link (VCK190 ↔ ZCU102) | 1 | ~$60 |
-| **8-port Gigabit Ethernet switch** (unmanaged desktop, metal) | Connects Host PC + Product (`10.0.0.2`) + Sim (`10.0.0.3`) | 1 | ~$35 |
+| **Passive SFP+ DAC cables (1 m)** *(for `ZCU208`)* **or 1× QSFP+ to 4× SFP+ breakout** *(for `VCK190`)* | 20–40 Gb/s TX/RX ADC/DAC sample link | 2–4 (or 1) | ~$30–$60 |
+| **8-port Gigabit Ethernet switch** (unmanaged desktop, metal) | Connects Host PC + Product (`10.0.0.2`) + Sim (`10.0.0.3`), carrying `:5005`, `:5006`, `:5010` | 1 | ~$35 |
 | **Cat6 Ethernet patch cables** (1–2 m) | Board A, Board B, Host PC → switch | 3 | ~$15 |
-| *(Optional)* PMOD RS-422 or CAN-FD adapters + cable | Dedicated non-Ethernet Aircraft ↔ Seeker link (if customer requires serial) | 2 | ~$60 |
-| **Total (Phase 1 digital-link bench)** | | | **~$3,310** |
+| **Total (Phase 1 digital-link bench add-ons)** | | | **~$3,280–$3,310** |
 
-*(Phase 2 analog-IF loopback, if ever needed later, adds either an FMC 4T1R DAC/ADC card on ZCU102
-for ~$1.5–$3k or a `ZCU208` RFSoC kit for ~$14k.)*
+*(Phase 2 analog-IF loopback into `ZCU208`'s real RF-ADCs, if needed later, adds either an FMC 4T1R
+DAC/ADC card on ZCU102 for ~$1.5–$3k or a second RFSoC board.)*
 
 ## Decisions for you
 
 1. **Simulator board:** approve **`ZCU102` (`XCZU9EG`, ~$3.2k)** as the standard World + Aircraft
-   simulator board (recommended: direct QSFP↔4×SFP+ link to VCK190 and doubles as our ZU9EG product
-   bring-up board), or prefer a second `VCK190` (~$14k, zero new platform work)?
-2. **Physical transport for the Customer Aircraft ↔ Seeker protocol on the Phase-1 bench:** run it
-   over a dedicated UDP port (`:5010`) on the same 1 GbE switch for immediate ZCU102 bring-up
-   (recommended for Phase 1, then move to dedicated Ethernet/RS-422 on the custom product board), or
-   add a PMOD RS-422/CAN-FD link between VCK190 and ZCU102 from day one?
+   simulator board (recommended: same UltraScale+ family as `ZCU208`, direct SFP+ DAC link, and
+   doubles as our `ZU9EG` product bring-up board)?
+2. **Aurora lane count on `ZCU208 ↔ ZCU102`:** start with **2 lanes on `sfp2`+`sfp3`** (20 Gb/s
+   net, single GT quad, 2 cables — simpler Vivado clocking, fits 16 Gb/s peak RX) or **4 lanes
+   across `sfp0..sfp3`** (40 Gb/s net, native 1:1 312.5 MHz, 4 cables)?
 3. **Who owns the guidance law in our real product:** confirm our assumption that the **customer's
    flight computer** runs PN/pursuit guidance from `SK_TRACK_REPORT` (and we deliver tracks +
    inertial LOS rates), rather than our seeker outputting steering acceleration commands directly?
-4. **Custom product board HIL connector:** when we lay out the custom `ZU9EG` (or `ZU43DR`) radar
-   board (`radar-processor-part-selection.md`), reserve **4 spare GTH/GTY lanes on a board-edge
-   QSFP+ or Samtec FireFly test connector** so the exact same ZCU102 simulator plugs straight into
-   production boards for HIL and factory test (recommended: yes)?
-5. **Analog IF loopback (`ZCU208` / FMC DAC-ADC):** defer to Phase 2 after the digital Aurora
-   two-board bench is running in CI (recommended), or start evaluating analog IF hardware now?
+4. **Custom product board HIL connector:** when we lay out the custom `ZU9EG` / `ZU43DR` radar
+   board (`radar-processor-part-selection.md`), reserve **2–4 spare GTH/GTY lanes on a board-edge
+   SFP+/QSFP+ or Samtec FireFly test connector** so the exact same `ZCU102` simulator plugs straight
+   into production boards for HIL and factory test (recommended: yes)?
+5. **Analog IF loopback (`ZCU102` + FMC DAC/ADC or 2nd RFSoC):** defer to Phase 2 after the digital
+   Aurora two-board bench is running in CI (recommended), or start evaluating analog IF hardware
+   now?
+
+*(Decided on 2026-12-14: shared 1 GbE switch with Aircraft ↔ Seeker on UDP `:5010` is approved for
+the lab bench; flight hardware will use a dedicated physical customer port.)*
