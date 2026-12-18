@@ -1,8 +1,9 @@
 # Getting a real RF radar running on dev boards
 
-Proposal, 2026-12-18. Evaluates AMD/Xilinx and Avnet dev boards vs. a custom PCB, specifies a
-phased Sub-6 GHz over-the-air RF front end (1-channel range-Doppler first, then 4-channel
-monopulse) for a lab/outdoor ground demo, and lays out the exact step-by-step path to run
+Proposal, 2026-12-18 (revised 2026-12-18: no-PA default for Phase 1–2, concrete 5.8 GHz antenna
+picks, RF/hardware safety notes). Evaluates AMD/Xilinx and Avnet dev boards vs. a custom PCB,
+specifies a phased Sub-6 GHz over-the-air RF front end (1-channel range-Doppler first, then
+4-channel monopulse) for a lab/outdoor ground demo, and lays out the exact step-by-step path to run
 `radar-processor` on real antennas with a clean upgrade path to 16 GHz Ku-band.
 
 ## In one minute
@@ -22,10 +23,14 @@ monopulse) for a lab/outdoor ground demo, and lays out the exact step-by-step pa
   chirp** (`125 MS/s`, 1.2 m range bins) with zero waveform redesign. Clocking `ZCU208`'s RF-ADCs
   at **5.000 GSPS** (40× hard DDC decimation → exact `125.000 MS/s`) samples 5.8 GHz directly in
   the 3rd Nyquist zone (800 MHz alias, well clear of Nyquist edges).
-- **Use separate TX and RX antennas (bistatic / quasi-monostatic) on a tripod.** Putting a TX horn
-  and RX horn/patch side by side with an RF absorber strip gives ~35–50 dB of natural isolation and
-  **eliminates the T/R switch, circulator, and T/R settling dead-time** on day one. A single GPIO
-  from PL blanks the external PA between pulses so PA noise never blinds the receiver.
+- **Use separate TX and RX antennas (bistatic / quasi-monostatic) on a tripod — and skip the PA to
+  start.** Putting a TX horn/patch and RX horn/patch side by side with an RF absorber strip gives
+  ~35–50 dB of natural isolation and **eliminates the T/R switch, circulator, and T/R settling
+  dead-time** on day one. Driving the TX antenna straight from `ZCU208`'s RF-DAC through a 5.8 GHz
+  BPF (~−8 dBm peak) still detects walkers out to ~70 m and cars out to ~150 m (thanks to ~43 dB
+  of pulse-compression + Doppler gain), eliminates PA blanking hardware, cannot fry the `ZCU208`
+  ADC, and stays automatically inside unlicensed FCC Part 15.249 limits. Add a PA later only when
+  you want 500 m+ range.
 - **Start 1T1R (sum-only range-Doppler), then add 3 RX channels for 4-channel monopulse.**
   `XM655`'s on-board SMAs only have **2** baluns per frequency band — enough for 1T1R out of the
   box, while 4-channel monopulse uses 4 matched external connectorized baluns on the kit's included
@@ -51,16 +56,15 @@ and future growth.
 ## The picture
 
 ```
-  PHASE 1 (1T1R range-Doppler)                 PHASE 2 (+3 RX -> 4-ch monopulse)
-  [ TX Horn 12-15 dBi ]                        [ TX Horn ]   [ 2x2 RX Patch / 4 Horns ]
+  PHASE 1 (1T1R range-Doppler, no PA)          PHASE 2 (+3 RX -> 4-ch monopulse)
+  [ TX Horn/Patch 14 dBi ]                     [ TX Horn ]   [ 2x2 RX Patch / 4 Horns ]
            ^                                        ^          |    |    |    |
-           |  (side-by-side on tripod,              |         (4x Limiter -> BPF -> LNA)
+           |  (side-by-side on tripod,              |         (4x BPF -> LNA -> Atten)
            |   absorber baffle: ~35-50 dB isol.)    |          |    |    |    |
-      [ 5.8 GHz PA ] <-- TX_PA_EN (GPIO)            |         (4x matched SMA baluns on
+      [ 5.8 GHz BPF ]                               |         (4x matched SMA baluns on
            ^                                        |          XM655 CoreHC2 harnesses)
-      [ 5.8 GHz BPF ]                               |          v    v    v    v
-           ^                                        +---[ XM655 Breakout Card ]---+
-           |  SMA (XM655 4.8-5.9 GHz balun)                    |  RFMC 2.0        |
+           |  (~-8 dBm peak; optional PA later)     |          v    v    v    v
+           |  SMA (XM655 4.8-5.9 GHz balun)         +---[ XM655 Breakout Card ]---+
            |                                                   v                  |
   +--------+----------------------------------------------------------------------+---+
   |  AMD ZCU208 (XCZU48DR) + CLK104 (locked 125 MHz / 5.0 GSPS RF clock + SYSREF)     |
@@ -76,15 +80,13 @@ and future growth.
   |                 GEM3 RJ45 (10.0.0.2) ---> UDP :5005 ---> host/radar_display.py    |
   +-----------------------------------------------------------------------------------+
                                                                     |
-  [ RX Horn 12-15 dBi ]                                             v
+  [ RX Horn/Patch 14 dBi ]                                          v
            |                                            Existing web UI (R-D map,
-      [ PIN Limiter ]  (protects LNA & ADC from TX leak)  waterfall, tracks, 3D view)
-           |
-      [ 5.8 GHz BPF ]  (rejects out-of-band Wi-Fi / Nyquist images)
+      [ 5.8 GHz BPF ]  (rejects Wi-Fi / Nyquist images)   waterfall, tracks, 3D view)
            |
       [ 5.8 GHz LNA ]  (+20 to +35 dB gain; sets thermal noise to ~4-8 LSB rms)
            |
-      [ Step Atten ]   (manual SMA pads / DSA to tune gain without clipping)
+      [ Step Atten ]   (manual SMA pads / DSA; add PIN limiter if PA is added later)
            |
            +---> SMA (XM655 4.8-5.9 GHz balun -> RF-ADC)
 ```
@@ -172,55 +174,69 @@ connectorized 4.8–5.9 GHz SMA baluns** (e.g., Marki `BAL-0006` / Mini-Circuits
 boards, ~$60–$120 each) to four CoreHC2 differential ADC pairs so all 4 quadrants have matched
 amplitude/phase response — zero custom PCB required!
 
-### Phase 1 RF chain (1 TX + 1 RX, bistatic, connectorized SMA)
+### Phase 1 RF chain (1 TX + 1 RX, bistatic, no PA, connectorized SMA)
 
-Mount all modules on a small aluminum plate behind the tripod antennas:
+Mount all modules on a small aluminum plate behind the tripod antennas (all antennas **linear /
+vertical polarization**):
 
-- **Antennas (bistatic):** Two **5.8 GHz directional horns or flat-panel patch antennas** (~12–15
-  dBi gain, ~30–40° beamwidth, ~$50–$150 each) mounted side by side (~30–50 cm spacing) with a strip
-  of microwave absorber foam between them (~35–50 dB TX-to-RX isolation).
-- **TX chain (`XM655` DAC SMA → TX antenna):**
+- **Antennas (connected in Step 3, bistatic):** Two identical 5.8 GHz linear-polarized antennas
+  mounted side by side (~30–50 cm spacing) with a strip of microwave absorber foam between them
+  (~35–50 dB TX-to-RX isolation):
+  - *Budget / fast:* **2× 14 dBi flat-panel patches** (~35° beamwidth, e.g. L-com `HG5814P`,
+    ~$65–$100 each).
+  - *Lab-grade (lower sidelobes, better isolation):* **2× WR-159 15 dBi pyramidal horns** (e.g.
+    A-INFO `LB-159-15-C-SF` or Pasternack `PE9860/SF-15`, ~$250–$500 each).
+- **TX chain (`XM655` DAC SMA → TX antenna — no PA needed!):**
   1. **5.8 GHz Bandpass Filter** (5.725–5.850 GHz, e.g. Mini-Circuits `VBFZ-5500-S+` or cavity/SAW
      5.8 GHz BPF) — strips DAC Nyquist images and out-of-band spurs.
-  2. **Medium-Power PA with fast enable/blanking** (e.g., +20 to +30 dBm / 0.1–1 W at 5.8 GHz, ~20–30
-     dB gain, Mini-Circuits `ZX60-5916MA-S+` / `ZVE-8G+` or Qorvo eval board + fast RF switch like
-     `ZYSWA-2-50DR+` driven by `TX_PA_EN` GPIO). **Blanking the TX chain during the receive gate is
-     mandatory** so PA thermal noise doesn't leak into the RX antenna and raise the noise floor.
-  3. **Fixed SMA attenuator pad(s)** (3–20 dB) to set legal/safe EIRP and avoid overdriving the PA.
+  2. *(Optional later for 500 m+ range):* Add a +20 to +30 dBm PA + fast RF blanking switch
+     (e.g. `ZYSWA-2-50DR+` driven by `rf_bridge`'s `TX_PA_EN` GPIO) and a PIN-diode limiter on RX.
 - **RX chain (RX antenna → `XM655` ADC SMA):**
-  1. **PIN-Diode RF Limiter** (e.g., Mini-Circuits `VLM-63-2W+` or `VLM-73-2W+`, +10 to +13 dBm flat
-     leakage) — cheap insurance that **protects the LNA and $16k `ZCU208` ADC** from direct TX
-     leakage or a reflector held right in front of the horn.
-  2. **5.8 GHz Bandpass Filter** (5.725–5.850 GHz) — rejects 2.4 GHz / 5.2 GHz Wi-Fi and out-of-band
+  1. **5.8 GHz Bandpass Filter** (5.725–5.850 GHz) — rejects 2.4 GHz / 5.2 GHz Wi-Fi and out-of-band
      Nyquist aliases.
-  3. **Low-Noise Amplifier(s)** (~25–35 dB total gain, NF ≤ 2 dB, e.g. 1–2× Mini-Circuits
-     `ZX60-83LN12+` or `ZVA-183-S+`). Target: put thermal noise at **~4–8 LSB rms** at the 14-bit
-     RF-ADC so `radar-processor`'s existing 16-bit pipeline runs at near-full sensitivity without
-     needing the 20-bit widening first.
-  4. **Manual SMA attenuators / digital step attenuator** (0–30 dB) to dial in gain in the field.
+  2. **Low-Noise Amplifier(s)** (~25–35 dB total gain, NF ≤ 2 dB, e.g. 1–2× Mini-Circuits
+     `ZX60-83LN12+` or `ZVA-183-S+`). **Still required even without a PA:** `ZCU208`'s bare RF-ADC
+     has a ~20–25 dB noise figure; the LNA sets the system NF to ~3 dB and puts thermal noise at
+     **~4–8 LSB rms** at the 14-bit ADC so `radar-processor`'s existing 16-bit pipeline runs at
+     near-full sensitivity.
+  3. **Manual SMA attenuators / digital step attenuator** (0–30 dB) to dial in gain in the field.
+  4. *(Optional in no-PA mode, mandatory if a PA is added):* **PIN-Diode RF Limiter** (e.g.
+     Mini-Circuits `VLM-63-2W+`) ahead of the LNA.
 
-### Quick link-budget sanity check (5.8 GHz ground demo)
+**Phase 2 RX antenna array (Step 4 — 2×2 monopulse):** Keep one Step 3 antenna for TX, and use **4×
+compact identical RX antennas** in a 2×2 grid spaced ~1.3–1.7λ (**~7–9 cm** center-to-center, giving
+±17°–22° unambiguous monopulse FOV — avoid large 20 cm Wi-Fi panels whose ~4λ spacing wraps phase
+every ±7°):
+- *Off-the-shelf patches:* 4× compact 8–9 dBi 5.8 GHz patches (~8×8 cm, e.g. L-com `HG5809P`), or
+- *Off-the-shelf horns:* 4× WR-159 10 dBi horns (e.g. A-INFO `LB-159-10-C-SF`, ~7 cm spacing), or
+- *Optional tiny PCB (~$50):* a 10×10 cm 2-layer Rogers 4350B board with 4 single microstrip patches
+  at 0.6λ (3.1 cm) spacing and 4 rear SMA jacks.
 
-With **+20 dBm (100 mW) TX**, **14 dBi TX & RX antennas**, **512-sample chirp** (+27 dB pulse
-compression), **64-pulse CPI** (+18 dB coherent Doppler integration → **+45 dB** total processing
-gain), and **3 dB RX NF** (100 MHz thermal noise = −91 dBm):
+### Quick link-budget sanity check (5.8 GHz ground demo, no PA vs. optional PA)
 
-- **Person / walker (RCS ≈ 0.5–1 m²):** easily **>25–35 dB SNR at 50–150 m**.
-- **Car (RCS ≈ 10 m²):** **>30 dB SNR out to 300–500 m**.
-- **Small quadcopter drone (RCS ≈ 0.05–0.1 m²):** **>18–20 dB SNR out to 100–200 m** (and **400–600
-  m** if bumped to a +30 dBm / 1 W PA under an experimental license).
+With **no PA (−8 dBm / 0.16 mW peak at TX antenna)**, **14 dBi TX & RX antennas**, **~43 dB**
+coherent processing gain (512-sample chirp + 64-pulse CPI − window loss), and **3 dB RX NF**:
 
-### Regulatory & RF safety note
+| Target | Assumed RCS | SNR @ 25 m | SNR @ 50 m | SNR @ 100 m | Max range (~15 dB SNR), no PA | With optional +20 dBm PA |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Car** | 10 m² | +46 dB | +34 dB | +22 dB | **~150 m** | **~750 m** |
+| **Walking person** | 0.5 m² | +33 dB | +21 dB | +9 dB | **~70 m** | **~350 m** |
+| **Small quadcopter** | 0.05 m² | +23 dB | +11 dB | — | **~40 m** | **~200 m** |
 
-- **Lab / coax / anechoic chamber:** unrestricted.
-- **Outdoor parking lot / rooftop:** Unlicensed **FCC Part 15.249** at 5.725–5.875 GHz allows up to
-  50 mV/m at 3 m (~−1 dBm average EIRP; because a pulsed radar has ~1% duty cycle at 2 kHz PRF ×
-  4.1 µs pulse, peak power can be up to +19 dBm EIRP within Part 15.249's 20 dB peak-to-average
-  limit — confirm exact Part 15.249 / 15.247 measurement rules before radiating outdoors). That is
-  already enough to track cars and people across a parking lot (~30–100 m).
-- For **1 W (+30 dBm) long-range drone/car tests** outdoors, apply for an **FCC Part 5 Experimental
-  License / STA** (straightforward for a specific site and frequency) or test at a private/licensed
-  range.
+### Safety & regulatory notes
+
+- **Human RF exposure (very safe):** At ~1% duty cycle (2–3 kHz PRF × 4.1 µs pulse) and −8 dBm peak
+  (no PA), average EIRP is **~−14 dBm (0.04 mW)** — **25,000× lower** than a home Wi-Fi router.
+  Even with an optional +20 dBm PA at 1% duty cycle, average EIRP is ~25 mW (~40× lower than Wi-Fi).
+- **Hardware safety:** Without a PA, even an accidental TX-to-RX coax connection puts −8 dBm into
+  `XM655`, which cannot damage the RF-ADC. If you later add a +20 to +30 dBm PA, always keep a PIN
+  limiter on RX, start loopback tests with ≥30–40 dB of SMA attenuation, and never run the PA into
+  an open/unterminated port.
+- **FCC compliance:** Stay strictly inside **5.725–5.850 GHz** (never drift into 5.25–5.725 GHz
+  DFS/weather-radar bands). With no PA, average EIRP (~−14 dBm) and peak EIRP (+6 dBm) sit well
+  below unlicensed **FCC Part 15.249** limits (50 mV/m @ 3 m ≈ −1 dBm avg / +19 dBm peak). For an
+  optional 1 W (+30 dBm) long-range outdoor test later, file an **FCC Part 5 Experimental License /
+  STA**.
 
 ## What changes in `radar-processor`
 
@@ -258,8 +274,8 @@ Each step stands alone and has a clear hardware check before moving on.
 
 - Order **1× AMD `ZCU208`** (`EK-U1-ZCU208-V1-G`; submit AMD End Use Statement immediately — lead
   time is typically 4–8 weeks, or check Mouser/Newark/Avnet stock) and the Phase 1 connectorized
-  5.8 GHz RF parts (limiter, 2× BPF, LNA, PA + RF blanking switch, attenuator kit, 2× 5.8 GHz horns
-  or patches, SMA cables, tripod).
+  5.8 GHz RF parts (2× BPF, LNA, SMA attenuator kit, 2× 5.8 GHz patches or horns, SMA cables,
+  tripod — **no PA needed**). Keep the antennas disconnected during Steps 1–2.
 - Once `ZCU208` arrives, run AMD's stock RF Evaluation Tool on `XM650` (and then `XM655` with a
   30 dB SMA attenuator cable from DAC to ADC at 5.785 GHz) to verify `CLK104` lock, 5.000 GSPS
   40× DDC/DUC, NCO tuning, and clean SFDR/noise floor before writing any custom RTL.
@@ -281,11 +297,13 @@ Each step stands alone and has a clear hardware check before moving on.
 
 ### 3. Phase 1 over-the-air 1T1R ground demo (range-Doppler + tracking)
 
-- Assemble the connectorized 5.8 GHz TX and RX chains on an aluminum plate behind the two horns/
-  patches on a tripod; verify `TX_PA_EN` blanking on a scope/spectrum analyzer and confirm RX
-  noise sits at ~4–8 LSB rms with TX off and does not clip with TX on.
-- Run indoors/outdoors at low power (Part 15.249) with a person walking toward/away from the tripod
-  holding a corner reflector (or cars driving past in a parking lot) at PRFs 2.0 / 2.5 / 3.0 kHz.
+- **Connect the two antennas** (TX and RX, side by side with absorber baffle) and assemble the
+  connectorized 5.8 GHz TX (BPF only) and RX (BPF → LNA → attenuator) chains on an aluminum plate
+  on a tripod; confirm RX thermal noise sits at ~4–8 LSB rms with TX off and does not clip with TX
+  on.
+- Run indoors/outdoors (automatically inside Part 15.249 with no PA) with a person walking toward/
+  away from the tripod (~25–70 m) or cars driving past in a parking lot (~50–150 m) at PRFs 2.0 /
+  2.5 / 3.0 kHz.
 - Record live telemetry (`radar_display.py --record`) and check SNR, range accuracy, Doppler
   velocity unfolding, and tracker lock on real moving targets.
 - **Done when:** the web display tracks a walking person and a moving car live in range and radial
@@ -348,11 +366,12 @@ Rough figures before quotes:
 | Item | Phase | Qty | Rough cost |
 | --- | --- | ---: | ---: |
 | **AMD `ZCU208` Evaluation Kit** (`EK-U1-ZCU208-V1-G`, incl. `CLK104`, `XM650`, `XM655`) | Phase 1 | 1 | **$15,995** |
-| 5.8 GHz TX chain: BPF + PA (+20 to +30 dBm) + fast RF blanking switch + SMA pads | Phase 1 | 1 set | ~$500–$1,200 |
-| 5.8 GHz RX chain: PIN limiter + BPF + LNA(s) + SMA attenuator kit | Phase 1 | 1 set | ~$400–$800 |
-| 5.8 GHz antennas (2× 12–15 dBi horns or flat-panel patches) + tripod + absorber + SMA cables | Phase 1 | 1 set | ~$400–$800 |
-| **Phase 1 total (1T1R over-the-air range-Doppler)** | | | **~$17.3k–$18.8k** |
-| **Phase 2 expansion (+3 RX chains for 4-ch monopulse):** 3× (limiter + BPF + LNA) + 4× matched 5.8 GHz SMA baluns + 2×2 patch array | Phase 2 | 1 set | **~$1,800–$3,000** |
+| 5.8 GHz TX chain (no PA): 5.8 GHz BPF + SMA jumper | Phase 1 | 1 set | ~$80–$150 |
+| 5.8 GHz RX chain: BPF + LNA(s) + SMA attenuator kit (+ optional limiter) | Phase 1 | 1 set | ~$350–$700 |
+| 5.8 GHz antennas (2× 14–15 dBi patches or WR-159 horns) + tripod + absorber + SMA cables | Phase 1 | 1 set | ~$300–$1,100 |
+| **Phase 1 total (1T1R over-the-air range-Doppler, no PA)** | | | **~$16.7k–$17.9k** |
+| **Phase 2 expansion (+3 RX chains for 4-ch monopulse):** 3× (BPF + LNA) + 4× matched 5.8 GHz SMA baluns + 4× compact 5.8 GHz RX patches/horns | Phase 2 | 1 set | **~$1,600–$2,800** |
+| *Optional range extension (500 m+):* +20 to +30 dBm 5.8 GHz PA + fast RF blanking switch + RX PIN limiter(s) | Optional | 1 set | *~$500–$1,200* |
 | *Budget alternative (if skipping `ZCU208`):* `ZCU102` (~$3.2k) + `AD9081-FMCA-EBZ` (~$2.8k) | Alt | 1 | *~$6,000 (+3–6 wks JESD bring-up)* |
 
 *(Note: `ZCU208` is not a throwaway demo expense — it directly fulfills the Product board purchase
@@ -366,9 +385,9 @@ already planned in `seeker-radar-two-board-split.md`.)*
 2. **Confirm 5.8 GHz ISM (5.725–5.850 GHz) as the Phase 1 band** (recommended — fits our full
    100 MHz chirp with zero matched-filter changes) and bistatic side-by-side antennas (no T/R
    switch)?
-3. **Power / regulatory target for Phase 1 outdoors:** start at unlicensed Part 15.249 levels
-   (parking-lot cars/walkers out to ~30–100 m, zero paperwork), or file an FCC Part 5 experimental
-   license now for 1 W (+30 dBm) longer-range drone tests?
+3. **No-PA Phase 1 confirmed** (recommended — ~70 m walker / ~150 m car range, zero ADC-damage
+   risk, automatically Part 15.249 compliant), or add a +20/+30 dBm PA + FCC Part 5 experimental
+   license up front for 500 m+ drone tests?
 4. **Combine `rf_bridge` with `fe_mux` from `seeker-radar-two-board-split.md` from the start**
    (recommended — one `ZCU208` bitstream handles both real RF and two-board HIL via `SIM_MODE`), or
    build a minimal standalone `rf_bridge` first?
